@@ -20,7 +20,8 @@
   ],
   "scripts": {
     "fetch-sdk": "bash scripts/fetch-wasm-sdk.sh",
-    "help": "node src/kx402.mjs help"
+    "help": "node src/kx402.mjs help",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"

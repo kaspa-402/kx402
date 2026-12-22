@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
+import { outpointKey, selectFundingUtxos } from "./funding.mjs";
 
 import {
   bytesToHex,
@@ -488,17 +489,21 @@ async function buildExactTransaction(input) {
 async function buildStandardExactTransaction(input) {
   const paymentAmount = BigInt(input.request.amount);
   const fundingNeeded = paymentAmount + DEFAULT_FEE_SOMPI;
-  const fundingUtxo = await selectFundingUtxo(
-    input.rpc,
-    input.fundingAddress,
+  // One coin when one covers the payment; otherwise several, largest first.
+  const fundingUtxos = selectFundingUtxos(
+    await getAddressUtxos(input.rpc, input.fundingAddress),
     fundingNeeded + 10_000_000n,
     input.spentOutpoints,
   );
-  const fundingAmount = BigInt(fundingUtxo.amount);
-  const fundingScriptPublicKey = scriptPublicKeyFromSerialized(
-    input.sdk,
-    fundingUtxo.scriptPublicKey,
-  );
+  const funding = fundingUtxos.map((utxo) => ({
+    outpoint: utxo.outpoint,
+    amount: BigInt(utxo.amount),
+    scriptPublicKey: scriptPublicKeyFromSerialized(
+      input.sdk,
+      utxo.scriptPublicKey,
+    ),
+  }));
+  const fundingAmount = funding.reduce((sum, coin) => sum + coin.amount, 0n);
   const outputs = [
     {
       value: paymentAmount,
@@ -511,11 +516,8 @@ async function buildStandardExactTransaction(input) {
       value: change,
       scriptPublicKey: input.sdk.payToAddressScript(input.fundingAddress),
     });
-  const inputBase = p2pkLegacyInputBase(
-    fundingUtxo.outpoint,
-    fundingAmount,
-    fundingScriptPublicKey,
-    0n,
+  const inputBases = funding.map((coin) =>
+    p2pkLegacyInputBase(coin.outpoint, coin.amount, coin.scriptPublicKey, 0n),
   );
   const txShape = {
     version: 0,
@@ -523,27 +525,30 @@ async function buildStandardExactTransaction(input) {
     lockTime: 0n,
     subnetworkId: NATIVE_SUBNETWORK_ID,
     gas: 0n,
-    storageMass: exactStorageMass(
-      [{ amount: fundingAmount, scriptPublicKey: fundingScriptPublicKey }],
-      outputs,
-    ),
+    storageMass: exactStorageMass(funding, outputs),
     payload: "",
   };
   const unsigned = new input.sdk.Transaction({
     ...txShape,
-    inputs: [{ ...inputBase, signatureScript: "" }],
+    inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
   });
-  const signatureScript = input.sdk.createInputSignature(
-    unsigned,
-    0,
-    input.fundingPrivateKey,
-    input.sdk.SighashType.All,
+  const signatureScripts = inputBases.map((_, index) =>
+    input.sdk.createInputSignature(
+      unsigned,
+      index,
+      input.fundingPrivateKey,
+      input.sdk.SighashType.All,
+    ),
   );
   const signed = new input.sdk.Transaction({
     ...txShape,
-    inputs: [{ ...inputBase, signatureScript }],
+    inputs: inputBases.map((base, index) => ({
+      ...base,
+      signatureScript: signatureScripts[index],
+    })),
   });
-  markOutpointSpent(input.spentOutpoints, fundingUtxo.outpoint);
+  for (const coin of funding)
+    markOutpointSpent(input.spentOutpoints, coin.outpoint);
   return exactPaymentArtifact(
     signed,
     input.fundingAddress,
@@ -1105,10 +1110,6 @@ function redactRpc(value) {
 
 function markOutpointSpent(spentOutpoints, outpoint) {
   spentOutpoints?.add(outpointKey(outpoint));
-}
-
-function outpointKey(outpoint) {
-  return `${outpoint.txid.toLowerCase()}:${outpoint.index}`;
 }
 
 function parseJson(text) {

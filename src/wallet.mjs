@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { fundingReport } from "./funding.mjs";
 
 import {
   encodePaymentSignatureHeader,
@@ -231,9 +232,14 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   if (payment.scheme !== "exact" || payment.paymentPayload.payload.type !== "exact-transaction")
     throw new Error("offer did not produce an exact-transaction payment");
 
+  // The wallet coins this payment spends and the change coins it creates, for callers that track coins.
+  const safe = JSON.parse(payment.paymentPayload.payload.transaction);
+  const fundingScript = wallet.sdk.payToAddressScript(wallet.fundingAddress);
+  const { spent, change } = fundingReport(safe, Number(fundingScript.version ?? 0).toString(16).padStart(4, "0") + String(fundingScript.script));
+
   if (dry) { // build only — return the safe-json tx without broadcasting or presenting (no spend)
     const tx = wallet.sdk.Transaction.deserializeFromSafeJSON(payment.paymentPayload.payload.transaction);
-    return { offer, dry: true, txid: String(tx.id), safe: JSON.parse(payment.paymentPayload.payload.transaction) };
+    return { offer, dry: true, txid: String(tx.id), spent, change, safe };
   }
 
   // Non-hosted mainnet: broadcast the signed tx ourselves and wait for on-chain acceptance, so the
@@ -254,7 +260,7 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   const text = await res.text();
   let body; try { body = JSON.parse(text); } catch { body = text; }
 
-  const result = { offer, status: res.status, body, txid: broadcastTxid };
+  const result = { offer, status: res.status, body, txid: broadcastTxid, spent, change };
   const settleHeader = res.headers.get(PAYMENT_RESPONSE_HEADER);
   if (res.status >= 200 && res.status < 300 && settleHeader) {
     const settlement = decodePaymentResponseHeader(settleHeader);

@@ -54,6 +54,8 @@ kx402 pay    https://host/exact --prompt "hi" --config-file .env   # pay and pri
 
 Input rides in the query on an exact GET — use `--text` / `--prompt` / `--model` / `--input` as the resource expects. Safety flags: `--max <sompi>` caps the spend; `--dry` builds the signed tx without broadcasting.
 
+A payment is funded from one coin (UTXO) when one covers it, otherwise from several, largest first, up to 50. With `--json` (and `--dry`) the result lists the coins the payment spent and the change coins it created: `spent` and `change`, each a list of `{ txid, index, amount }` in sompi.
+
 ## SDK
 
 ```js
