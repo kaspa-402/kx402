@@ -4,7 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { outpointKey, selectFundingUtxos } from "./funding.mjs";
+import {
+  feeForInputs,
+  outpointKey,
+  selectFundingUtxos,
+} from "./funding.mjs";
 
 import {
   bytesToHex,
@@ -488,13 +492,16 @@ async function buildExactTransaction(input) {
 
 async function buildStandardExactTransaction(input) {
   const paymentAmount = BigInt(input.request.amount);
-  const fundingNeeded = paymentAmount + DEFAULT_FEE_SOMPI;
-  // One coin when one covers the payment; otherwise several, largest first.
+  // One coin when one covers the payment; otherwise several, largest first. The fee grows with the
+  // number of coins once the transaction is heavy enough to need more than the default.
   const fundingUtxos = selectFundingUtxos(
     await getAddressUtxos(input.rpc, input.fundingAddress),
-    fundingNeeded + 10_000_000n,
+    (count) =>
+      paymentAmount + feeForInputs(count, DEFAULT_FEE_SOMPI) + 10_000_000n,
     input.spentOutpoints,
   );
+  const fundingNeeded =
+    paymentAmount + feeForInputs(fundingUtxos.length, DEFAULT_FEE_SOMPI);
   const funding = fundingUtxos.map((utxo) => ({
     outpoint: utxo.outpoint,
     amount: BigInt(utxo.amount),
@@ -547,6 +554,14 @@ async function buildStandardExactTransaction(input) {
       signatureScript: signatureScripts[index],
     })),
   });
+  // Never hand out a payment the network would refuse for its fee.
+  const minimumFee = BigInt(
+    input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
+  );
+  if (fundingNeeded - paymentAmount < minimumFee)
+    throw new Error(
+      `payment from ${funding.length} coins needs a fee of ${minimumFee} sompi; ${fundingNeeded - paymentAmount} was allowed`,
+    );
   for (const coin of funding)
     markOutpointSpent(input.spentOutpoints, coin.outpoint);
   return exactPaymentArtifact(

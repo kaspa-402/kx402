@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { selectFundingUtxos, fundingReport, outpointKey, MAX_FUNDING_INPUTS } from "../src/funding.mjs";
+import { selectFundingUtxos, fundingReport, feeForInputs, outpointKey, MAX_FUNDING_INPUTS } from "../src/funding.mjs";
 
 const coin = (n, amount) => ({ outpoint: { txid: n.toString(16).padStart(64, "0"), index: 0 }, amount: String(amount) });
 const amounts = (coins) => coins.map((c) => Number(c.amount));
@@ -75,4 +75,21 @@ test("fundingReport: no change output, payment to the wallet's own address, fore
     outputs: [{ value: "80", scriptPublicKey: mine }],
   };
   assert.deepEqual(fundingReport(tx, mine), { spent: [{ txid: "4".repeat(64), index: 2, amount: "90" }], change: [] });
+});
+
+test("fee: the default up to 13 coins, then by mass at the network minimum plus 10 %", () => {
+  const base = 2_000_000n;
+  assert.equal(feeForInputs(1, base), base);
+  assert.equal(feeForInputs(13, base), base);
+  assert.equal(feeForInputs(14, base), 110n * (1_500n + 1_200n * 14n));
+  assert.equal(feeForInputs(50, base), 6_765_000n);
+  // always above 100 sompi per gram of a mass measured on mainnet (6 coins, 2 outputs: 8,022 grams)
+  assert.ok(feeForInputs(6, 0n) > 100n * 8_022n);
+});
+
+test("the amount to reach may grow with the number of coins", () => {
+  const coins = Array.from({ length: 6 }, (_, i) => coin(i + 1, 100));
+  // 250 for the payment plus 20 per coin: three coins give 300 < 310, four give 400 >= 330
+  assert.equal(selectFundingUtxos(coins, (n) => 250n + 20n * BigInt(n)).length, 4);
+  assert.throws(() => selectFundingUtxos(coins, (n) => 550n + 20n * BigInt(n)), /cannot fund/);
 });
