@@ -64,14 +64,52 @@ const RESOLVER_SEEDS = [
   "eric.kaspa.stream", "maxim.kaspa.stream", "sean.kaspa.stream", "troy.kaspa.stream",
   "jake.kaspa.green", "mark.kaspa.green", "noah.kaspa.blue", "ryan.kaspa.blue", "john.kaspa.red", "mike.kaspa.red",
 ];
-async function resolveNodeUrl(networkId) {
-  for (const s of [...RESOLVER_SEEDS].sort(() => Math.random() - 0.5)) {
-    try {
-      const r = await fetch(`https://${s}/v2/kaspa/${networkId}/tls/wrpc/borsh`, { signal: AbortSignal.timeout(8000) });
-      if (r.ok) { const j = await r.json().catch(() => ({})); if (j?.url) return j.url; }
-    } catch { /* try next seed */ }
+async function resolveNodeUrl(seed, networkId) {
+  try {
+    const r = await fetch(`https://${seed}/v2/kaspa/${networkId}/tls/wrpc/borsh`, { signal: AbortSignal.timeout(8000) });
+    if (r.ok) { const j = await r.json().catch(() => ({})); if (j?.url) return j.url; }
+  } catch { /* the caller tries the next seed */ }
+  return null;
+}
+
+// Connect to `url` and check the node is usable. A node can accept the socket and then never
+// answer, and the SDK's own connect timeout does not always fire, so the whole attempt is raced
+// against a hard timeout.
+async function connectUsable(sdk, url, networkId, timeoutMs) {
+  const encoding = /\/borsh(\b|$)/.test(url) ? sdk.Encoding.Borsh : sdk.Encoding.SerdeJson;
+  const rpc = new sdk.RpcClient({ url, encoding, networkId });
+  let timer;
+  try {
+    await Promise.race([
+      (async () => {
+        await rpc.connect({ timeoutDuration: timeoutMs, retries: 0 });
+        const info = await rpc.getServerInfo();
+        if (!info.isSynced) throw new Error("node reports unsynced");
+        if (!info.hasUtxoIndex) throw new Error("node has no UTXO index");
+      })(),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`node did not answer within ${timeoutMs / 1000}s`)), timeoutMs + 2000); }),
+    ]);
+    return rpc;
+  } catch (e) {
+    rpc.disconnect().catch(() => undefined);
+    throw e;
+  } finally { clearTimeout(timer); }
+}
+
+// A configured node is used as given. Otherwise nodes are resolved one seed at a time, in random
+// order, until one connects and is usable (at most MAX_NODE_ATTEMPTS nodes are tried).
+const MAX_NODE_ATTEMPTS = 4;
+async function connectNode(sdk, networkId, rpcUrl) {
+  if (rpcUrl) return connectUsable(sdk, rpcUrl, networkId, 15_000);
+  let attempts = 0, last = "no resolver answered";
+  for (const seed of [...RESOLVER_SEEDS].sort(() => Math.random() - 0.5)) {
+    const url = await resolveNodeUrl(seed, networkId);
+    if (!url) continue;
+    try { return await connectUsable(sdk, url, networkId, 6_000); }
+    catch (e) { last = e instanceof Error ? e.message : String(e); }
+    if (++attempts >= MAX_NODE_ATTEMPTS) break;
   }
-  throw new Error(`could not resolve a ${networkId} wRPC node from the PNN resolver`);
+  throw new Error(`could not connect to a usable ${networkId} wRPC node (${attempts} tried; last: ${last})`);
 }
 
 // Wait until the payment tx is accepted per the SAME REST indexer the gateway verifies against
@@ -147,13 +185,7 @@ export async function openWallet(cfg) {
   const fundingPrivateKey = new sdk.PrivateKey(fundingPrivateKeyHex);
   const fundingAddress = fundingPrivateKey.toAddress(networkId).toString();
 
-  const rpcUrl = cfg.rpcUrl || await resolveNodeUrl(networkId); // mainnet: resolve a PNN borsh node
-  const rpcEncoding = /\/borsh(\b|$)/.test(rpcUrl) ? sdk.Encoding.Borsh : sdk.Encoding.SerdeJson;
-  const rpc = new sdk.RpcClient({ url: rpcUrl, encoding: rpcEncoding, networkId });
-  await rpc.connect({ timeoutDuration: 15_000, retries: 2 });
-  const info = await rpc.getServerInfo();
-  if (!info.isSynced) throw new Error("configured node reports unsynced");
-  if (!info.hasUtxoIndex) throw new Error("configured node has no UTXO index");
+  const rpc = await connectNode(sdk, networkId, cfg.rpcUrl); // mainnet: resolve a PNN borsh node
 
   const addressCodec = H.makeAddressCodec(sdk, networkId);
   const fundingProvider = H.makeFundingProvider({
