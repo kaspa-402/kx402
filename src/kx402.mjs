@@ -9,7 +9,7 @@
 //   kx402 balance                       show the wallet's spendable balance
 //   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
 //   kx402 pay    <url> [--text "..."]   pay the offer and print the result
-  kx402 retry  <url> --payment <p>    present an earlier payment again (pays nothing)
+//   kx402 retry  <url> --payment <p>    present an earlier payment again (pays nothing)
 //
 // Common flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
