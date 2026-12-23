@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fundingReport } from "./funding.mjs";
+import { presentWithRetry, retryTicket } from "./retry.mjs";
 
 import {
   encodePaymentSignatureHeader,
@@ -232,8 +233,8 @@ export function readOffer(header, network) {
   };
 }
 
-// Pay an x402 exact offer at `url`. opts: { maxAmountSompi?, dry? }. Returns { offer, status, body, settlement? }.
-export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
+// Pay an x402 exact offer at `url`. opts: { maxAmountSompi?, dry?, retryDelaysMs? }. Returns { offer, status, body, settlement? }.
+export async function payExact(wallet, url, { maxAmountSompi, dry, retryDelaysMs } = {}) {
   const header = await wallet.H.fetchPaymentRequired(url);
   const offer = readOffer(header, wallet.network);
   const maxSompi = maxAmountSompi ? String(maxAmountSompi) : offer.amount;
@@ -288,11 +289,15 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
 
   // Submit the PAYMENT-SIGNATURE and return the response as-is (don't throw on non-200; the caller reports it).
   const sigHeader = encodePaymentSignatureHeader(payment.paymentPayload);
-  const res = await fetch(url, { method: "GET", redirect: "error", headers: { [PAYMENT_SIGNATURE_HEADER]: sigHeader } });
-  const text = await res.text();
-  let body; try { body = JSON.parse(text); } catch { body = text; }
+  // A gateway that took the payment and could not deliver may say the same payment is good for a
+  // retry: present it again (never a new payment) after a short wait, a couple of times.
+  const res = await presentWithRetry({ url, headerName: PAYMENT_SIGNATURE_HEADER, header: sigHeader, delays: retryDelaysMs });
+  const body = res.body;
 
-  const result = { offer, status: res.status, body, txid: broadcastTxid, spent, change };
+  const result = { offer, status: res.status, body, txid: broadcastTxid, spent, change, retries: res.retries };
+  // Still not delivered: what is needed to present this payment again later (`kx402 retry`).
+  const ticket = retryTicket(url, sigHeader, body);
+  if (ticket) result.retry = ticket;
   const settleHeader = res.headers.get(PAYMENT_RESPONSE_HEADER);
   if (res.status >= 200 && res.status < 300 && settleHeader) {
     const settlement = decodePaymentResponseHeader(settleHeader);
@@ -316,4 +321,14 @@ export function applyInput(url, params = {}) {
     if (params[key] !== undefined && params[key] !== null && params[key] !== true) u.searchParams.set(key, String(params[key]));
   }
   return u.toString();
+}
+
+// Present a payment again that a gateway said is good for a retry (the `retry` of an earlier result).
+// Nothing is paid: no wallet is needed.
+export async function retryPayment({ url, payment }, { retryDelaysMs = [] } = {}) {
+  const res = await presentWithRetry({ url, headerName: PAYMENT_SIGNATURE_HEADER, header: payment, delays: retryDelaysMs });
+  const result = { status: res.status, body: res.body, retries: res.retries };
+  const ticket = retryTicket(url, payment, res.body);
+  if (ticket) result.retry = ticket;
+  return result;
 }

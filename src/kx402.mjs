@@ -9,11 +9,12 @@
 //   kx402 balance                       show the wallet's spendable balance
 //   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
 //   kx402 pay    <url> [--text "..."]   pay the offer and print the result
+  kx402 retry  <url> --payment <p>    present an earlier payment again (pays nothing)
 //
 // Common flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
 // KASPA_X402_FUNDING_WALLET (wallet-key:<path> or 64-hex), KASPA_X402_NETWORK (default kaspa:testnet-10).
-import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel } from "./wallet.mjs";
+import { openWallet, payExact, retryPayment, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel } from "./wallet.mjs";
 
 function parseArgs(argv) {
   const flags = {};
@@ -43,6 +44,7 @@ const HELP = `kx402 — Kaspa x402 wallet-agent
   kx402 balance                       show spendable balance
   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
   kx402 pay    <url> [--text "..."]   pay the offer and print the result
+  kx402 retry  <url> --payment <p>    present an earlier payment again (pays nothing)
   kx402 mcp                           run the MCP server (stdio) for agent clients
 
 flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>`;
@@ -90,6 +92,15 @@ async function main() {
       if (asJson) console.log(JSON.stringify(offer, null, 2));
       else console.log(`offer for ${resourceLabel(offer.resource) || full}\n  scheme   ${offer.scheme} (${offer.profile})\n  network  ${offer.network}\n  price    ${kas(offer.amount)} KAS (${offer.amount} sompi)\n  pay to   ${offer.payTo}`);
     } finally { await w.close(); }
+    return;
+  }
+
+  if (command === "retry") { // present a payment again that a gateway said is good for a retry; pays nothing
+    const url = positional[0];
+    if (!url || !flags.payment || flags.payment === true) throw new Error("usage: kx402 retry <url> --payment <the 'retry.payment' of an earlier result>");
+    const r = await retryPayment({ url, payment: String(flags.payment) });
+    console.log(JSON.stringify(r, null, 2));
+    if (!(r.status >= 200 && r.status < 300)) process.exitCode = 2;
     return;
   }
 

@@ -54,6 +54,8 @@ kx402 pay    https://host/exact --prompt "hi" --config-file .env   # pay and pri
 
 Input rides in the query on an exact GET — use `--text` / `--prompt` / `--model` / `--input` as the resource expects. Safety flags: `--max <sompi>` caps the spend; `--dry` builds the signed tx without broadcasting.
 
+When a gateway took the payment and then could not deliver, it may answer 502 with `retryable: true`: the same payment is good for another try of the same request. `kx402` presents it again by itself after 5 and 20 seconds, never paying twice. If it is still not served, the `--json` result carries `retry: { url, payment, until }`; `kx402 retry <url> --payment <payment>` presents it again later.
+
 A payment is funded from one coin (UTXO) when one covers it, otherwise from several, largest first, up to 50. The fee is 0.02 KAS; from 14 coins up it rises with the transaction's mass (about 0.068 KAS at 50 coins), and a payment whose fee would be under the network minimum is not built. With `--json` (and `--dry`) the result lists the coins the payment spent and the change coins it created: `spent` and `change`, each a list of `{ txid, index, amount }` in sompi.
 
 ## SDK
