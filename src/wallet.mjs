@@ -200,7 +200,7 @@ export async function openWallet(cfg) {
     sdk, rpc, H, networkId, network: cfg.network, dataDir: cfg.dataDir,
     fundingAddress, addressCodec, fundingProvider, signer,
     // Non-hosted mainnet: the payer broadcasts + waits for acceptance, so the gateway settles via REST-verify.
-    broadcast: cfg.network === "kaspa:mainnet",
+    broadcast: cfg.network === "kaspa:mainnet" || process.env.KASPA_X402_PAYER_BROADCAST === "1", // also for a testnet gateway that verifies on chain
     chainApiBase: cfg.chainApiBase || CHAIN_API_BASE[cfg.network],
     async balanceSompi() {
       const utxos = await H.getAddressUtxos(rpc, fundingAddress);

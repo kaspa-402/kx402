@@ -43,6 +43,8 @@ import {
 const DEFAULT_GATEWAY_URL = "https://demo.kaspa-x402.org";
 const DEFAULT_CONFIRMATION_TIMEOUT_MS = 120_000;
 const DEFAULT_FEE_SOMPI = 2_000_000n;
+// Kept aside when coins are picked, so a fee raised to the network's minimum can still be paid.
+const FEE_HEADROOM_SOMPI = 3_000_000n;
 const DEFAULT_HEAD_AMOUNT = 100_000_000n;
 const DEFAULT_ADDITIVE_THRESHOLD = 10_000_000n;
 const EXACT_KIP10_COMPUTE_BUDGET = 10;
@@ -496,12 +498,14 @@ async function buildStandardExactTransaction(input) {
   // number of coins once the transaction is heavy enough to need more than the default.
   const fundingUtxos = selectFundingUtxos(
     await getAddressUtxos(input.rpc, input.fundingAddress),
+    // payment, fee, the smallest change coin worth keeping, and room for a fee raised by storage mass
     (count) =>
-      paymentAmount + feeForInputs(count, DEFAULT_FEE_SOMPI) + 10_000_000n,
+      paymentAmount +
+      feeForInputs(count, DEFAULT_FEE_SOMPI) +
+      10_000_000n +
+      FEE_HEADROOM_SOMPI,
     input.spentOutpoints,
   );
-  const fundingNeeded =
-    paymentAmount + feeForInputs(fundingUtxos.length, DEFAULT_FEE_SOMPI);
   const funding = fundingUtxos.map((utxo) => ({
     outpoint: utxo.outpoint,
     amount: BigInt(utxo.amount),
@@ -511,57 +515,78 @@ async function buildStandardExactTransaction(input) {
     ),
   }));
   const fundingAmount = funding.reduce((sum, coin) => sum + coin.amount, 0n);
-  const outputs = [
-    {
-      value: paymentAmount,
-      scriptPublicKey: input.sdk.payToAddressScript(input.request.payTo),
-    },
-  ];
-  const change = fundingAmount - fundingNeeded;
-  if (change >= 10_000_000n)
-    outputs.push({
-      value: change,
-      scriptPublicKey: input.sdk.payToAddressScript(input.fundingAddress),
-    });
   const inputBases = funding.map((coin) =>
     p2pkLegacyInputBase(coin.outpoint, coin.amount, coin.scriptPublicKey, 0n),
   );
-  const txShape = {
-    version: 0,
-    outputs,
-    lockTime: 0n,
-    subnetworkId: NATIVE_SUBNETWORK_ID,
-    gas: 0n,
-    storageMass: exactStorageMass(funding, outputs),
-    payload: "",
-  };
-  const unsigned = new input.sdk.Transaction({
-    ...txShape,
-    inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
-  });
-  const signatureScripts = inputBases.map((_, index) =>
-    input.sdk.createInputSignature(
-      unsigned,
-      index,
-      input.fundingPrivateKey,
-      input.sdk.SighashType.All,
-    ),
-  );
-  const signed = new input.sdk.Transaction({
-    ...txShape,
-    inputs: inputBases.map((base, index) => ({
-      ...base,
-      signatureScript: signatureScripts[index],
-    })),
-  });
-  // Never hand out a payment the network would refuse for its fee.
-  const minimumFee = BigInt(
-    input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
-  );
-  if (fundingNeeded - paymentAmount < minimumFee)
-    throw new Error(
-      `payment from ${funding.length} coins needs a fee of ${minimumFee} sompi; ${fundingNeeded - paymentAmount} was allowed`,
+  // Build and sign the payment with a given fee.
+  const build = (fee) => {
+    const outputs = [
+      {
+        value: paymentAmount,
+        scriptPublicKey: input.sdk.payToAddressScript(input.request.payTo),
+      },
+    ];
+    const change = fundingAmount - paymentAmount - fee;
+    if (change >= 10_000_000n)
+      outputs.push({
+        value: change,
+        scriptPublicKey: input.sdk.payToAddressScript(input.fundingAddress),
+      });
+    const txShape = {
+      version: 0,
+      outputs,
+      lockTime: 0n,
+      subnetworkId: NATIVE_SUBNETWORK_ID,
+      gas: 0n,
+      storageMass: exactStorageMass(funding, outputs),
+      payload: "",
+    };
+    const unsigned = new input.sdk.Transaction({
+      ...txShape,
+      inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
+    });
+    const signatureScripts = inputBases.map((_, index) =>
+      input.sdk.createInputSignature(
+        unsigned,
+        index,
+        input.fundingPrivateKey,
+        input.sdk.SighashType.All,
+      ),
     );
+    return new input.sdk.Transaction({
+      ...txShape,
+      inputs: inputBases.map((base, index) => ({
+        ...base,
+        signatureScript: signatureScripts[index],
+      })),
+    });
+  };
+  // The fee starts at the usual one and is raised until it covers the network's minimum for the
+  // transaction as built. A small payment or a small change coin weighs far more than its bytes
+  // (storage mass), so the minimum cannot be known before the outputs are. Never hand out a payment
+  // the network would refuse for its fee.
+  let fee = feeForInputs(funding.length, DEFAULT_FEE_SOMPI);
+  let signed;
+  for (let round = 0; ; round += 1) {
+    if (fundingAmount - paymentAmount - fee < 0n)
+      throw new Error(
+        `the coins picked (${fundingAmount} sompi) do not cover the payment and a fee of ${fee} sompi`,
+      );
+    signed = build(fee);
+    const minimumFee = BigInt(
+      input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
+    );
+    if (minimumFee === 0n)
+      throw new Error(
+        "the payment is too heavy to be a standard transaction (a very small payment or change coin); fund the wallet with a larger coin",
+      );
+    if (fee >= minimumFee) break;
+    if (round >= 4)
+      throw new Error(
+        `payment from ${funding.length} coins needs a fee of ${minimumFee} sompi; ${fee} was reached`,
+      );
+    fee = minimumFee + minimumFee / 10n;
+  }
   for (const coin of funding)
     markOutpointSpent(input.spentOutpoints, coin.outpoint);
   return exactPaymentArtifact(
