@@ -1,6 +1,6 @@
 {
   "name": "kx402",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Kaspa x402 agent payer — SDK, CLI, and MCP server for paying x402 v2 services on Kaspa.",
   "mcpName": "io.github.Kali123411/kx402",
   "type": "module",
