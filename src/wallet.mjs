@@ -8,6 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fundingReport } from "./funding.mjs";
+import { resourceUrl } from "./url.mjs";
 
 import {
   encodePaymentSignatureHeader,
@@ -234,6 +235,7 @@ export function readOffer(header, network) {
 
 // Pay an x402 exact offer at `url`. opts: { maxAmountSompi?, dry? }. Returns { offer, status, body, settlement? }.
 export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
+  url = resourceUrl(url); // the same URL for the offer, the payment and the paid request
   const header = await wallet.H.fetchPaymentRequired(url);
   const offer = readOffer(header, wallet.network);
   const maxSompi = maxAmountSompi ? String(maxAmountSompi) : offer.amount;
@@ -311,9 +313,9 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
 
 // The resource's input rides in the query on an exact GET: text for summarize, prompt/model for chat, etc.
 export function applyInput(url, params = {}) {
-  const u = new URL(url);
+  const u = new URL(resourceUrl(url));
   for (const key of ["text", "prompt", "model", "input"]) {
     if (params[key] !== undefined && params[key] !== null && params[key] !== true) u.searchParams.set(key, String(params[key]));
   }
-  return u.toString();
+  return resourceUrl(u.toString());
 }
