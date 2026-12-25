@@ -100,7 +100,7 @@ async function main() {
     const w = await openWallet(cfg);
     try {
       const r = await payExact(w, full, { maxAmountSompi: flags.max, dry: !!flags.dry });
-      if (r.dry) { console.log(JSON.stringify({ txid: r.txid, safe: r.safe }, null, 2)); return; }
+      if (r.dry) { console.log(JSON.stringify({ txid: r.txid, spent: r.spent, change: r.change, safe: r.safe }, null, 2)); return; }
       if (asJson) { console.log(JSON.stringify(r, null, 2)); return; }
       if (r.status >= 200 && r.status < 300) {
         const summary = r.body?.result?.summary;
