@@ -1,0 +1,148 @@
+// Spending limits set by whoever runs the wallet: a hard cap per payment, and a budget per rolling
+// period counted from a local log. This is the one place where a payment is allowed or refused; the
+// CLI, the MCP server and the SDK all reach it through payExact. No SDK and no network here.
+//
+// The budget counts what leaves the wallet: the amount paid plus the network fee. A payment is
+// checked before it is signed, and written to the log before it is sent. It is never taken back out,
+// because a payment whose outcome is unknown may have gone through. Any doubt about the log (it
+// cannot be read, written or understood) refuses the payment.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const CAP = "KASPA_X402_MAX_PER_PAYMENT_SOMPI";
+const BUDGET = "KASPA_X402_BUDGET_SOMPI";
+const PERIOD = "KASPA_X402_BUDGET_PERIOD";
+const DATA_DIR = "KASPA_X402_DATA_DIR";
+
+const UNIT_MS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+const LOCK_WAIT_MS = 5_000;
+
+function parseSompi(name, value) {
+  if (!/^\d+$/.test(value)) throw new Error(`${name} must be a whole number of sompi, got "${value}"`);
+  return BigInt(value);
+}
+
+// "90s", "30m", "24h" or "7d", in milliseconds.
+export function parsePeriod(value) {
+  const m = /^(\d+)([smhd])$/.exec(value);
+  const ms = m ? Number(m[1]) * UNIT_MS[m[2]] : 0;
+  if (!Number.isSafeInteger(ms) || ms <= 0)
+    throw new Error(`${PERIOD} must be a number and a unit (s, m, h or d), such as 24h, got "${value}"`);
+  return ms;
+}
+
+// Read the limits with `get(name)`, which returns a setting or an empty value. A setting that is
+// present but wrong is an error, never "no limit".
+export function readLimits(get) {
+  const cap = get(CAP), budget = get(BUDGET), period = get(PERIOD);
+  const limits = {};
+  if (cap) limits.maxPerPaymentSompi = parseSompi(CAP, cap);
+  if (budget || period) {
+    if (!budget || !period) throw new Error(`${BUDGET} and ${PERIOD} must be set together`);
+    limits.budgetSompi = parseSompi(BUDGET, budget);
+    limits.periodMs = parsePeriod(period);
+    limits.period = period;
+    // Not the current directory: the count would start again from zero in another one.
+    const dir = get(DATA_DIR) || path.join(os.homedir(), ".kx402");
+    if (!path.isAbsolute(dir)) throw new Error(`${DATA_DIR} must be an absolute path when ${BUDGET} is set, got "${dir}"`);
+    limits.logDir = dir;
+  }
+  return limits;
+}
+
+// Total of the log's payments made after `since`. Every line must be understood.
+function spentSince(text, since) {
+  if (text !== "" && !text.endsWith("\n")) throw new Error("the last line is incomplete");
+  let total = 0n;
+  text.split("\n").slice(0, -1).forEach((line, i) => {
+    let entry;
+    try { entry = JSON.parse(line); } catch { /* reported below */ }
+    const at = Date.parse(entry?.at);
+    if (!Number.isFinite(at) || typeof entry.sompi !== "string" || !/^\d+$/.test(entry.sompi))
+      throw new Error(`line ${i + 1} is not a valid entry`);
+    if (at > since) total += BigInt(entry.sompi);
+  });
+  return total;
+}
+
+// The limits as applied to one wallet. `limits` comes from readLimits; the log is kept per address.
+export function makeSpendGuard(limits, address, { now = Date.now, lockWaitMs = LOCK_WAIT_MS } = {}) {
+  const { maxPerPaymentSompi, budgetSompi, periodMs, period, logDir } = limits;
+  const hasBudget = budgetSompi !== undefined;
+  const logFile = hasBudget ? path.join(logDir, `spend-${address.replace(/[^A-Za-z0-9]/g, "-")}.jsonl`) : null;
+
+  const refuse = (what, e) => new Error(`refusing to pay: ${what} (${e instanceof Error ? e.message : e})`);
+
+  // Open the log for writing (creating it if needed), check the budget, then let `write` add to it.
+  function withLog(costSompi, write) {
+    let fd, spent;
+    try {
+      fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+      fd = fs.openSync(logFile, "a+", 0o600);
+      spent = spentSince(fs.readFileSync(logFile, "utf8"), now() - periodMs);
+    } catch (e) {
+      if (fd !== undefined) fs.closeSync(fd);
+      throw refuse(`cannot use the spend log ${logFile}`, e);
+    }
+    try {
+      if (spent + costSompi > budgetSompi)
+        throw new Error(`over budget: this payment costs ${costSompi} sompi with its fee, and ${spent} of ${budgetSompi} sompi are already spent in the last ${period}`);
+      if (write) {
+        try { write(fd); } catch (e) { throw refuse(`cannot write the spend log ${logFile}`, e); }
+      }
+    } finally { fs.closeSync(fd); }
+  }
+
+  // One process at a time between reading the log and adding to it. A lock left by a process that
+  // was killed is not removed here: nothing tells it apart from one in use.
+  async function lock() {
+    const lockFile = `${logFile}.lock`;
+    const deadline = Date.now() + lockWaitMs;
+    for (;;) {
+      try {
+        fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
+        fs.closeSync(fs.openSync(lockFile, "wx", 0o600));
+        return () => fs.rmSync(lockFile, { force: true });
+      } catch (e) {
+        if (e.code !== "EEXIST") throw refuse(`cannot lock the spend log ${logFile}`, e);
+        if (Date.now() >= deadline)
+          throw refuse("the spend log is locked", `if no other kx402 is running, delete ${lockFile}`);
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  return {
+    logFile,
+
+    // The most this payment may be: the caller's own maximum (the offer's amount by default), which
+    // the cap can only lower. Throws when the offer is above it.
+    maxFor(offerSompi, callerMaxSompi) {
+      const offer = BigInt(offerSompi);
+      const callerMax = callerMaxSompi ? BigInt(callerMaxSompi) : offer;
+      if (offer > callerMax) throw new Error(`offer wants ${offer} sompi but --max is ${callerMax}`);
+      if (maxPerPaymentSompi !== undefined && offer > maxPerPaymentSompi)
+        throw new Error(`offer wants ${offer} sompi but ${CAP} is ${maxPerPaymentSompi}`);
+      return maxPerPaymentSompi !== undefined && maxPerPaymentSompi < callerMax ? maxPerPaymentSompi : callerMax;
+    },
+
+    // Before signing: throws when the budget does not cover `costSompi` or the log cannot be used.
+    check(costSompi) {
+      if (hasBudget) withLog(BigInt(costSompi));
+    },
+
+    // Before sending: check again and count the payment, as one step. From here on it stays counted.
+    async record({ costSompi, amountSompi, txid, payTo }) {
+      if (!hasBudget) return;
+      const unlock = await lock();
+      try {
+        withLog(BigInt(costSompi), (fd) => {
+          const entry = { at: new Date(now()).toISOString(), sompi: String(costSompi), amount: String(amountSompi), txid, payTo };
+          fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+          fs.fsyncSync(fd);
+        });
+      } finally { unlock(); }
+    },
+  };
+}

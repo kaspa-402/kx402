@@ -37,6 +37,24 @@
           "description": "kaspa:mainnet or kaspa:testnet-10 (default testnet-10).",
           "format": "string",
           "isRequired": false
+        },
+        {
+          "name": "KASPA_X402_MAX_PER_PAYMENT_SOMPI",
+          "description": "Optional hard cap on one payment, in sompi. The tool's max_sompi can only lower it.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "KASPA_X402_BUDGET_SOMPI",
+          "description": "Optional budget per rolling period, in sompi, network fees included. Set with KASPA_X402_BUDGET_PERIOD.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "KASPA_X402_BUDGET_PERIOD",
+          "description": "The budget's period, such as 30m, 24h or 7d.",
+          "format": "string",
+          "isRequired": false
         }
       ]
     }
