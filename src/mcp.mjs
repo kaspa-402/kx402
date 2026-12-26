@@ -9,9 +9,12 @@
 //   KASPA_X402_FUNDING_WALLET     wallet-key:<path> or 64-hex funding key
 //   KASPA_X402_NETWORK            kaspa:mainnet | kaspa:testnet-10 (default testnet-10)
 //   KASPA_X402_RPC_URL            optional; otherwise a PNN node is resolved automatically
+//   KASPA_X402_MAX_PER_PAYMENT_SOMPI, KASPA_X402_BUDGET_SOMPI, KASPA_X402_BUDGET_PERIOD
+//                                 optional spending limits, out of the agent's reach (./limits.mjs)
 //
 // SAFETY: `pay` spends real funds. Every payment is bounded by the offer's own payTo/profile and by
 // max_sompi (defaults to the offer amount) — the wallet will not pay a different recipient or more.
+// max_sompi is the agent's own argument: it can lower the operator's cap, never raise it.
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -82,8 +85,8 @@ server.registerTool(
   "kaspa_x402_pay",
   {
     title: "Pay an x402 offer",
-    description: "Pay a Kaspa x402 resource and return its result. SPENDS REAL FUNDS — bounded by the offer's payTo and by max_sompi.",
-    inputSchema: { ...inputShape, max_sompi: z.string().optional().describe("Hard cap on the amount to pay, in sompi. Defaults to the offer amount.") },
+    description: "Pay a Kaspa x402 resource and return its result. SPENDS REAL FUNDS — bounded by the offer's payTo, by max_sompi and by any limits the operator set.",
+    inputSchema: { ...inputShape, max_sompi: z.string().optional().describe("Hard cap on the amount to pay, in sompi. Defaults to the offer amount. Cannot raise the operator's cap.") },
   },
   async ({ url, max_sompi, ...params }) => {
     try {

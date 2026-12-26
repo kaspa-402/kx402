@@ -468,6 +468,7 @@ export function makeFundingProvider(input) {
         schnorr: input.schnorr,
         request,
         spentOutpoints: input.spentOutpoints,
+        checkSpend: input.checkSpend,
       });
     },
     async getUtxos(addresses) {
@@ -572,6 +573,9 @@ async function buildStandardExactTransaction(input) {
       throw new Error(
         `the coins picked (${fundingAmount} sompi) do not cover the payment and a fee of ${fee} sompi`,
       );
+    // What leaves the wallet: change too small to keep goes to the fee.
+    const change = fundingAmount - paymentAmount - fee;
+    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount);
     signed = build(fee);
     const minimumFee = BigInt(
       input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
@@ -634,6 +638,7 @@ async function buildKip10ExactTransaction(input) {
   ];
   if (change >= 10_000_000n)
     outputs.push({ value: change, scriptPublicKey: changeScriptPublicKey });
+  input.checkSpend?.(change >= 10_000_000n ? fundingNeeded : fundingAmount);
   const headInput = p2shComputeBudgetInputBase(
     head.expectedHeadOutpoint,
     headAmount,

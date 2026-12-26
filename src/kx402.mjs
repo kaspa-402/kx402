@@ -13,6 +13,7 @@
 // Common flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
 // KASPA_X402_FUNDING_WALLET (wallet-key:<path> or 64-hex), KASPA_X402_NETWORK (default kaspa:testnet-10).
+// Spending limits (KASPA_X402_MAX_PER_PAYMENT_SOMPI, KASPA_X402_BUDGET_SOMPI, KASPA_X402_BUDGET_PERIOD) have no flag.
 import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel } from "./wallet.mjs";
 
 function parseArgs(argv) {
