@@ -7,7 +7,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { fundingReport } from "./funding.mjs";
+import { fundingReport, outpointKey } from "./funding.mjs";
+import { makeSpendGuard, readLimits } from "./limits.mjs";
 import { resourceUrl } from "./url.mjs";
 
 import {
@@ -55,6 +56,7 @@ export function resolveWalletConfig({ wasm, rpc, wallet, network, dataDir, confi
     fundingWallet: wallet || pick("KASPA_X402_FUNDING_WALLET"),
     network: network || pick("KASPA_X402_NETWORK", "kaspa:testnet-10"),
     dataDir: dataDir || pick("KASPA_X402_DATA_DIR", path.join(process.cwd(), ".kx402")),
+    limits: readLimits(pick), // from the environment or the config file only: no flag changes them
   };
 }
 
@@ -157,7 +159,8 @@ async function diagCompare(apiBase, txid, safe) {
 }
 
 // ---- wallet ---------------------------------------------------------------
-// Open a funded wallet against a Kaspa node. cfg = { sdkPath, fundingWallet, network, rpcUrl?, dataDir?, chainApiBase? }.
+// Open a funded wallet against a Kaspa node. cfg = { sdkPath, fundingWallet, network, rpcUrl?, dataDir?, chainApiBase?, limits? }.
+// Without `limits` (see ./limits.mjs) they are read from the environment.
 export async function openWallet(cfg) {
   for (const [k, label] of [["sdkPath", "KASPA_X402_KASPA_WASM_MODULE"],
                             ["fundingWallet", "KASPA_X402_FUNDING_WALLET"]]) {
@@ -186,19 +189,22 @@ export async function openWallet(cfg) {
   const fundingPrivateKey = new sdk.PrivateKey(fundingPrivateKeyHex);
   const fundingAddress = fundingPrivateKey.toAddress(networkId).toString();
 
+  const spendGuard = makeSpendGuard(cfg.limits ?? readLimits((k) => process.env[k]), fundingAddress);
+
   const rpc = await connectNode(sdk, networkId, cfg.rpcUrl); // mainnet: resolve a PNN borsh node
 
+  const spentOutpoints = new Set();
   const addressCodec = H.makeAddressCodec(sdk, networkId);
   const fundingProvider = H.makeFundingProvider({
     rpc, sdk, network: cfg.network, networkId,
     fundingPrivateKey, fundingPrivateKeyHex, fundingAddress, schnorr,
-    spentOutpoints: new Set(),
+    spentOutpoints, checkSpend: spendGuard.check,
   });
   const signer = H.makeSigner({ schnorr, dataDir: cfg.dataDir });
 
   return {
     sdk, rpc, H, networkId, network: cfg.network, dataDir: cfg.dataDir,
-    fundingAddress, addressCodec, fundingProvider, signer,
+    fundingAddress, addressCodec, fundingProvider, signer, spendGuard, spentOutpoints,
     // Non-hosted mainnet: the payer broadcasts + waits for acceptance, so the gateway settles via REST-verify.
     broadcast: cfg.network === "kaspa:mainnet" || process.env.KASPA_X402_PAYER_BROADCAST === "1", // also for a testnet gateway that verifies on chain
     chainApiBase: cfg.chainApiBase || CHAIN_API_BASE[cfg.network],
@@ -238,9 +244,7 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   url = resourceUrl(url); // the same URL for the offer, the payment and the paid request
   const header = await wallet.H.fetchPaymentRequired(url);
   const offer = readOffer(header, wallet.network);
-  const maxSompi = maxAmountSompi ? String(maxAmountSompi) : offer.amount;
-  if (BigInt(offer.amount) > BigInt(maxSompi))
-    throw new Error(`offer wants ${offer.amount} sompi but --max is ${maxSompi}`);
+  const maxSompi = String(wallet.spendGuard.maxFor(offer.amount, maxAmountSompi));
 
   const client = new DirectModeClient({
     fundingProvider: wallet.fundingProvider,
@@ -274,6 +278,16 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   if (dry) { // build only — return the safe-json tx without broadcasting or presenting (no spend)
     const tx = wallet.sdk.Transaction.deserializeFromSafeJSON(payment.paymentPayload.payload.transaction);
     return { offer, dry: true, txid: String(tx.id), spent, change, safe };
+  }
+
+  // Count the payment before anything leaves this process, and keep it counted whatever happens next.
+  // The cost is what the wallet loses: coins spent less change, so the amount plus the network fee.
+  const sum = (coins) => coins.reduce((s, c) => s + BigInt(c.amount), 0n);
+  try {
+    await wallet.spendGuard.record({ costSompi: sum(spent) - sum(change), amountSompi: offer.amount, txid: safe.id, payTo: offer.payTo });
+  } catch (e) { // nothing was sent: the coins picked are free for another payment
+    for (const c of spent) wallet.spentOutpoints.delete(outpointKey({ txid: c.txid, index: c.index }));
+    throw e;
   }
 
   // Non-hosted mainnet: broadcast the signed tx ourselves and wait for on-chain acceptance, so the

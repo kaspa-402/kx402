@@ -42,6 +42,24 @@ Copy `.env.example` to `.env` and fill it in (or pass any of these as flags / en
 | `KASPA_X402_FUNDING_WALLET` | `wallet-key:/path/to/wallet.key` or a raw 64-hex key |
 | `KASPA_X402_NETWORK` | `kaspa:mainnet` or `kaspa:testnet-10` (default) |
 | `KASPA_X402_RPC_URL` | Optional; a public PNN node is resolved automatically if unset |
+| `KASPA_X402_MAX_PER_PAYMENT_SOMPI` | Optional; see [Spending limits](#spending-limits) |
+| `KASPA_X402_BUDGET_SOMPI`, `KASPA_X402_BUDGET_PERIOD` | Optional; see [Spending limits](#spending-limits) |
+
+## Spending limits
+
+`max_sompi` (and `--max`) is chosen by the caller, so an agent sets its own. Whoever runs the wallet can add limits the agent does not choose:
+
+| Variable | Meaning |
+| --- | --- |
+| `KASPA_X402_MAX_PER_PAYMENT_SOMPI` | Hard cap on the amount of one payment. `max_sompi` / `--max` can only lower it. |
+| `KASPA_X402_BUDGET_SOMPI` | Most the wallet may spend per period, network fees included. |
+| `KASPA_X402_BUDGET_PERIOD` | The period, such as `30m`, `24h` or `7d`. It rolls: each payment counts for one full period. Set together with the budget. |
+
+They apply to the MCP server, `kx402 pay` and the SDK alike, and have no command-line flag. Unset, nothing changes. A value that cannot be read is an error, not "no limit".
+
+The budget is counted from a log of payments, one file per wallet address, in `KASPA_X402_DATA_DIR` (an absolute path) or `~/.kx402`. Each payment is checked before it is signed and written to the log before it is sent. It then stays counted even if it fails or its outcome is unknown, because it may have gone through. If the log cannot be read, written or understood, kx402 refuses to pay. The log is never trimmed; deleting it starts the count again.
+
+**What this does not do.** It stops an agent that goes wrong: one that loops, or is talked into paying. It does not stop someone who has the funding key, or who can change the variables or the log, since all of them are on the same machine. An agent with a shell under the same user is in that position. Keep in the wallet only what you can afford to lose.
 
 ## CLI
 
@@ -71,7 +89,7 @@ Every payment is bounded by a `fundingPolicy` derived from the offer itself — 
 
 ## MCP server
 
-Run `kx402 mcp` (or the `kx402-mcp` bin) — a stdio server exposing `kaspa_x402_address`, `kaspa_x402_balance`, `kaspa_x402_offer`, and `kaspa_x402_pay` (which spends real funds, bounded by `max_sompi`). Example client config:
+Run `kx402 mcp` (or the `kx402-mcp` bin) — a stdio server exposing `kaspa_x402_address`, `kaspa_x402_balance`, `kaspa_x402_offer`, and `kaspa_x402_pay` (which spends real funds, bounded by `max_sompi` and by your [spending limits](#spending-limits)). Example client config:
 
 ```json
 {
