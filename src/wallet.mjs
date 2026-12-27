@@ -286,6 +286,8 @@ export function readOffer(header, network) {
 }
 
 // Pay an x402 exact offer at `url`. opts: { maxAmountSompi?, dry? }. Returns { offer, status, body, settlement? }.
+// With `dry`, returns what the payment would be: the signed transaction (`safe`), or, when a budget is set, only
+// its details and nothing signed, since a signed transaction could be broadcast without being counted.
 export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   url = resourceUrl(url); // the same URL for the offer, the payment and the paid request
   // How long each step took, in ms, for callers that want to know where a payment's time goes.
@@ -297,8 +299,11 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   const offer = readOffer(header, wallet.network);
   const maxSompi = String(wallet.spendGuard.maxFor(offer.amount, maxAmountSompi));
 
+  const unsigned = Boolean(dry) && wallet.spendGuard.hasBudget;
   const client = new DirectModeClient({
-    fundingProvider: wallet.fundingProvider,
+    fundingProvider: unsigned
+      ? { ...wallet.fundingProvider, payExactTransaction: (request) => wallet.fundingProvider.payExactTransaction(request, { sign: false }) }
+      : wallet.fundingProvider,
     signer: wallet.signer,
     store: new MemoryChannelStore(),
     addressCodec: wallet.addressCodec,
@@ -332,16 +337,21 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   const fundingScript = wallet.sdk.payToAddressScript(wallet.fundingAddress);
   const { spent, change } = fundingReport(safe, Number(fundingScript.version ?? 0).toString(16).padStart(4, "0") + String(fundingScript.script));
 
+  // What the wallet loses: the coins spent less the change, so the amount plus the network fee.
+  const sum = (coins) => coins.reduce((s, c) => s + BigInt(c.amount), 0n);
+  const costSompi = sum(spent) - sum(change);
+
+  if (unsigned)
+    return { offer, dry: true, signed: false, amount: offer.amount, fee: String(costSompi - BigInt(offer.amount)), payTo: offer.payTo, spent, change };
+
   if (dry) { // build only — return the safe-json tx without broadcasting or presenting (no spend)
     const tx = wallet.sdk.Transaction.deserializeFromSafeJSON(payment.paymentPayload.payload.transaction);
     return { offer, dry: true, txid: String(tx.id), spent, change, safe };
   }
 
   // Count the payment before anything leaves this process, and keep it counted whatever happens next.
-  // The cost is what the wallet loses: coins spent less change, so the amount plus the network fee.
-  const sum = (coins) => coins.reduce((s, c) => s + BigInt(c.amount), 0n);
   try {
-    await wallet.spendGuard.record({ costSompi: sum(spent) - sum(change), amountSompi: offer.amount, txid: safe.id, payTo: offer.payTo });
+    wallet.spendGuard.record({ costSompi, amountSompi: offer.amount, txid: safe.id, payTo: offer.payTo });
   } catch (e) { // nothing was sent: the coins picked are free for another payment
     for (const c of spent) wallet.spentOutpoints.delete(outpointKey({ txid: c.txid, index: c.index }));
     throw e;

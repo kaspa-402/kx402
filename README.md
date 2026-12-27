@@ -58,9 +58,11 @@ Copy `.env.example` to `.env` and fill it in (or pass any of these as flags / en
 | `KASPA_X402_BUDGET_SOMPI` | Most the wallet may spend per period, network fees included. |
 | `KASPA_X402_BUDGET_PERIOD` | The period, such as `30m`, `24h` or `7d`. It rolls: each payment counts for one full period. Set together with the budget. |
 
-They apply to the MCP server, `kx402 pay` and the SDK alike, and have no command-line flag. Unset, nothing changes. A value that cannot be read is an error, not "no limit".
+They apply to the MCP server, `kx402 pay`, `kx402 serve` and the SDK alike, and have no command-line flag. Unset, nothing changes. A value that cannot be read is an error, not "no limit".
 
 The budget is counted from a log of payments, one file per wallet address, in `KASPA_X402_DATA_DIR` (an absolute path) or `~/.kx402`. Each payment is checked before it is signed and written to the log before it is sent. It then stays counted even if it fails or its outcome is unknown, because it may have gone through. If the log cannot be read, written or understood, kx402 refuses to pay. The log is never trimmed; deleting it starts the count again.
+
+With a budget set, `--dry` (and `dry` in the SDK) shows the amount, the fee, the recipient, the coins it would spend and the change, but signs nothing: a signed transaction could be broadcast by anyone who has it, without being counted. A dry run is held to the limits and is not counted.
 
 **What this does not do.** It stops an agent that goes wrong: one that loops, or is talked into paying. It does not stop someone who has the funding key, or who can change the variables or the log, since all of them are on the same machine. An agent with a shell under the same user is in that position. Keep in the wallet only what you can afford to lose.
 
@@ -74,7 +76,7 @@ kx402 pay    https://host/exact --prompt "hi" --config-file .env   # pay and pri
 kx402 serve  --config-file .env                  # stay open; pay requests given as JSON lines on stdin
 ```
 
-Input rides in the query on an exact GET — use `--text` / `--prompt` / `--model` / `--input` as the resource expects. Safety flags: `--max <sompi>` caps the spend; `--dry` builds the signed tx without broadcasting.
+Input rides in the query on an exact GET — use `--text` / `--prompt` / `--model` / `--input` as the resource expects. Safety flags: `--max <sompi>` caps the spend; `--dry` builds the signed tx without broadcasting (with a [budget](#spending-limits) set, it shows the payment's details and signs nothing).
 
 A payment is funded from one coin (UTXO) when one covers it, otherwise from several, largest first, up to 50. The fee is 0.02 KAS; from 14 coins up it rises with the transaction's mass (about 0.068 KAS at 50 coins), and a payment whose fee would be under the network minimum is not built. With `--json` (and `--dry`) the result lists the coins the payment spent and the change coins it created: `spent` and `change`, each a list of `{ txid, index, amount }` in sompi, and `timings`: how long each step took, in ms (`offer`, `lock`, `build`, `submit`, `accepted`, `paidRequest`).
 

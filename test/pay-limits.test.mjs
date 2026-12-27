@@ -2,6 +2,7 @@
 // node and the gateway.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -9,6 +10,7 @@ import path from "node:path";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import * as H from "../src/core.mjs";
 import { makeSpendGuard, readLimits } from "../src/limits.mjs";
+import { lockDir, lockPath } from "../src/lock.mjs";
 import { payExact } from "../src/wallet.mjs";
 
 const NETWORK = "kaspa:testnet-10";
@@ -22,6 +24,8 @@ const MINE = "kaspatest:mine", SELLER = "kaspatest:seller";
 function setup(t, vars = {}, { coins = 1, minimumFee = 0n, submit = async () => {} } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kx402-pay-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  process.env.KASPA_X402_LOCK_DIR = path.join(dir, "locks");
+  t.after(() => { delete process.env.KASPA_X402_LOCK_DIR; });
   const seen = { signed: 0, submitted: 0, presented: 0 };
 
   class Transaction {
@@ -88,7 +92,7 @@ test("no limit set: pays, and writes no log", async (t) => {
   const r = await payExact(wallet, URL_);
   assert.equal(r.status, 200);
   assert.equal(seen.presented, 1);
-  assert.deepEqual(fs.readdirSync(dir), []);
+  assert.deepEqual(fs.readdirSync(dir), ["locks"]); // the wallet lock's directory, no spend log
 });
 
 test("an offer above the cap is refused before anything is signed, even with a higher max", async (t) => {
@@ -166,10 +170,47 @@ test("a payment refused after signing is not sent, and gives its coins back", as
   assert.equal(wallet.spentOutpoints.size, 0);
 });
 
-test("--dry is held to the limits but counts nothing", async (t) => {
-  const { wallet, log } = setup(t, budget(COST), { coins: 2 });
-  assert.equal((await payExact(wallet, URL_, { dry: true })).dry, true);
+test("payments started at the same time wait for the wallet's lock and stop at the budget", async (t) => {
+  const { wallet, seen, log } = setup(t, budget(2n * COST), { coins: 10 });
+  const results = await Promise.allSettled(Array.from({ length: 4 }, () => payExact(wallet, URL_)));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 2);
+  assert.ok(results.filter((r) => r.status === "rejected").every((r) => /over budget/.test(r.reason.message)));
+  assert.equal(seen.presented, 2);
+  assert.equal(log().length, 2);
+});
+
+test("a wallet lock left by a killed process does not stop a wallet with a budget", async (t) => {
+  const { wallet, log } = setup(t, budget(COST));
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid; // a process that has ended
+  fs.mkdirSync(lockDir(), { recursive: true });
+  fs.writeFileSync(lockPath(MINE), JSON.stringify({ pid: gone, who: "kx402 pay", since: Date.now() }));
+  await payExact(wallet, URL_);
+  assert.equal(log().length, 1);
+});
+
+test("--dry with a budget: the payment's details, nothing signed, nothing counted", async (t) => {
+  const { wallet, seen, log } = setup(t, budget(COST));
+  const r = await payExact(wallet, URL_, { dry: true });
+  assert.equal(seen.signed, 0);
+  assert.equal(r.safe, undefined);
+  assert.deepEqual(
+    { signed: r.signed, amount: r.amount, fee: r.fee, payTo: r.payTo, spent: r.spent.map((c) => c.amount), change: r.change.map((c) => c.amount) },
+    { signed: false, amount: String(PRICE), fee: String(FEE), payTo: SELLER, spent: ["1000000000"], change: [String(1_000_000_000n - COST)] },
+  );
   assert.deepEqual(log(), []);
-  wallet.spendGuard = makeSpendGuard({ maxPerPaymentSompi: 1n }, MINE);
-  await assert.rejects(payExact(wallet, URL_, { dry: true }), /KASPA_X402_MAX_PER_PAYMENT_SOMPI/);
+  await payExact(wallet, URL_); // the same coin is still free, and the budget still whole
+  assert.equal(log().length, 1);
+});
+
+test("--dry is held to the budget and to the cap", async (t) => {
+  await assert.rejects(payExact(setup(t, budget(COST - 1n)).wallet, URL_, { dry: true }), /over budget/);
+  t.mock.restoreAll();
+  await assert.rejects(payExact(setup(t, { KASPA_X402_MAX_PER_PAYMENT_SOMPI: "1" }).wallet, URL_, { dry: true }), /KASPA_X402_MAX_PER_PAYMENT_SOMPI/);
+});
+
+test("--dry without a budget still returns the signed transaction", async (t) => {
+  const { wallet, seen } = setup(t);
+  const r = await payExact(wallet, URL_, { dry: true });
+  assert.equal(seen.signed, 1);
+  assert.equal(r.txid, r.safe.id);
 });

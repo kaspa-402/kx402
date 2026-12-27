@@ -16,7 +16,6 @@ const PERIOD = "KASPA_X402_BUDGET_PERIOD";
 const DATA_DIR = "KASPA_X402_DATA_DIR";
 
 const UNIT_MS = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
-const LOCK_WAIT_MS = 5_000;
 
 function parseSompi(name, value) {
   if (!/^\d+$/.test(value)) throw new Error(`${name} must be a whole number of sompi, got "${value}"`);
@@ -67,7 +66,7 @@ function spentSince(text, since) {
 }
 
 // The limits as applied to one wallet. `limits` comes from readLimits; the log is kept per address.
-export function makeSpendGuard(limits, address, { now = Date.now, lockWaitMs = LOCK_WAIT_MS } = {}) {
+export function makeSpendGuard(limits, address, { now = Date.now } = {}) {
   const { maxPerPaymentSompi, budgetSompi, periodMs, period, logDir } = limits;
   const hasBudget = budgetSompi !== undefined;
   const logFile = hasBudget ? path.join(logDir, `spend-${address.replace(/[^A-Za-z0-9]/g, "-")}.jsonl`) : null;
@@ -94,27 +93,9 @@ export function makeSpendGuard(limits, address, { now = Date.now, lockWaitMs = L
     } finally { fs.closeSync(fd); }
   }
 
-  // One process at a time between reading the log and adding to it. A lock left by a process that
-  // was killed is not removed here: nothing tells it apart from one in use.
-  async function lock() {
-    const lockFile = `${logFile}.lock`;
-    const deadline = Date.now() + lockWaitMs;
-    for (;;) {
-      try {
-        fs.mkdirSync(logDir, { recursive: true, mode: 0o700 });
-        fs.closeSync(fs.openSync(lockFile, "wx", 0o600));
-        return () => fs.rmSync(lockFile, { force: true });
-      } catch (e) {
-        if (e.code !== "EEXIST") throw refuse(`cannot lock the spend log ${logFile}`, e);
-        if (Date.now() >= deadline)
-          throw refuse("the spend log is locked", `if no other kx402 is running, delete ${lockFile}`);
-      }
-      await new Promise((r) => setTimeout(r, 25));
-    }
-  }
-
   return {
     logFile,
+    hasBudget,
 
     // The most this payment may be: the caller's own maximum (the offer's amount by default), which
     // the cap can only lower. Throws when the offer is above it.
@@ -132,17 +113,15 @@ export function makeSpendGuard(limits, address, { now = Date.now, lockWaitMs = L
       if (hasBudget) withLog(BigInt(costSompi));
     },
 
-    // Before sending: check again and count the payment, as one step. From here on it stays counted.
-    async record({ costSompi, amountSompi, txid, payTo }) {
+    // Before sending: check again and count the payment. From here on it stays counted. The caller
+    // holds the wallet's lock (./lock.mjs), as payExact does, so no other process pays in between.
+    record({ costSompi, amountSompi, txid, payTo }) {
       if (!hasBudget) return;
-      const unlock = await lock();
-      try {
-        withLog(BigInt(costSompi), (fd) => {
-          const entry = { at: new Date(now()).toISOString(), sompi: String(costSompi), amount: String(amountSompi), txid, payTo };
-          fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`);
-          fs.fsyncSync(fd);
-        });
-      } finally { unlock(); }
+      withLog(BigInt(costSompi), (fd) => {
+        const entry = { at: new Date(now()).toISOString(), sompi: String(costSompi), amount: String(amountSompi), txid, payTo };
+        fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`);
+        fs.fsyncSync(fd);
+      });
     },
   };
 }
