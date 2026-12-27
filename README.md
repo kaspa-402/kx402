@@ -41,7 +41,10 @@ Copy `.env.example` to `.env` and fill it in (or pass any of these as flags / en
 | `KASPA_X402_KASPA_WASM_MODULE` | Path to the v2.0.0 nodejs WASM SDK `kaspa.js` |
 | `KASPA_X402_FUNDING_WALLET` | `wallet-key:/path/to/wallet.key` or a raw 64-hex key |
 | `KASPA_X402_NETWORK` | `kaspa:mainnet` or `kaspa:testnet-10` (default) |
-| `KASPA_X402_RPC_URL` | Optional; a public PNN node is resolved automatically if unset |
+| `KASPA_X402_RPC_URL` | Optional: your own node's wRPC address (it must be synced and run with `--utxoindex`). Unset: a public PNN node is resolved automatically |
+| `KASPA_X402_RPC_FALLBACK` | Optional: `resolver` lets kx402 use a public node when the configured one does not answer. Unset: the configured node or nothing |
+| `KASPA_X402_ACCEPT_POLL_MS` | Optional: how often the chain index is asked whether a payment is accepted (default 500) |
+| `KASPA_X402_LOCK_DIR` | Optional: where the wallet lock is kept (default `~/.kx402/locks`) |
 
 ## CLI
 
@@ -50,11 +53,18 @@ kx402 addr    --config-file .env                 # show the wallet address (fund
 kx402 balance --config-file .env                 # spendable KAS
 kx402 offer  https://host/exact --config-file .env   # inspect a 402 offer (no payment)
 kx402 pay    https://host/exact --prompt "hi" --config-file .env   # pay and print the result
+kx402 serve  --config-file .env                  # stay open; pay requests given as JSON lines on stdin
 ```
 
 Input rides in the query on an exact GET — use `--text` / `--prompt` / `--model` / `--input` as the resource expects. Safety flags: `--max <sompi>` caps the spend; `--dry` builds the signed tx without broadcasting.
 
-A payment is funded from one coin (UTXO) when one covers it, otherwise from several, largest first, up to 50. The fee is 0.02 KAS; from 14 coins up it rises with the transaction's mass (about 0.068 KAS at 50 coins), and a payment whose fee would be under the network minimum is not built. With `--json` (and `--dry`) the result lists the coins the payment spent and the change coins it created: `spent` and `change`, each a list of `{ txid, index, amount }` in sompi.
+A payment is funded from one coin (UTXO) when one covers it, otherwise from several, largest first, up to 50. The fee is 0.02 KAS; from 14 coins up it rises with the transaction's mass (about 0.068 KAS at 50 coins), and a payment whose fee would be under the network minimum is not built. With `--json` (and `--dry`) the result lists the coins the payment spent and the change coins it created: `spent` and `change`, each a list of `{ txid, index, amount }` in sompi, and `timings`: how long each step took, in ms (`offer`, `lock`, `build`, `submit`, `accepted`, `paidRequest`).
+
+**One spender at a time.** A payment holds a lock on its wallet from before it reads the wallet's coins until the payment is accepted, so two payments from one wallet (two `kx402 pay`, a `serve` and a `pay`, or another program that takes the same lock) wait for each other instead of spending the same coin. The lock is a file, `wallet-<first 16 hex of sha256(address)>.lock` in `KASPA_X402_LOCK_DIR`, created exclusively and holding `{"pid","who","since"}`; one left by a process that is gone is taken over. A waiter gives up after two minutes and names the holder.
+
+**Paying often: `kx402 serve`.** Starting kx402 loads the SDK, finds a node and connects before it can pay. `serve` does that once and keeps the wallet and the connection open. It writes `{"ready":true,"address","node"}`, then answers each line `{"id","url","max"}` with `{"id","ok":true,"result":{…}}` (what `pay --json` prints) or `{"id","ok":false,"error":"…"}`, one payment at a time. The node is checked before each payment and replaced when it has stopped answering. Closing stdin ends it.
+
+**Waiting for acceptance.** After sending a payment kx402 waits until the public chain index reports it accepted with its inputs and outputs, because that index is what a gateway checks the payment against; presenting earlier gets a payment that is on the chain refused. The index shows a payment a few seconds after it was sent.
 
 ## SDK
 

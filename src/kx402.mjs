@@ -9,6 +9,7 @@
 //   kx402 balance                       show the wallet's spendable balance
 //   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
 //   kx402 pay    <url> [--text "..."]   pay the offer and print the result
+//   kx402 serve                         keep one wallet and node connection open; pay requests given as JSON lines
 //
 // Common flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
@@ -32,7 +33,7 @@ function parseArgs(argv) {
 
 function cfgFromFlags(flags) {
   return resolveWalletConfig({
-    wasm: flags.wasm, rpc: flags.rpc, wallet: flags.wallet, network: flags.network,
+    wasm: flags.wasm, rpc: flags.rpc, rpcFallback: flags["rpc-fallback"], wallet: flags.wallet, network: flags.network,
     dataDir: flags["data-dir"], configFile: flags["config-file"],
   });
 }
@@ -43,9 +44,10 @@ const HELP = `kx402 — Kaspa x402 wallet-agent
   kx402 balance                       show spendable balance
   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
   kx402 pay    <url> [--text "..."]   pay the offer and print the result
+  kx402 serve                         stay open and pay requests given as JSON lines on stdin (see src/serve.mjs)
   kx402 mcp                           run the MCP server (stdio) for agent clients
 
-flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>`;
+flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --rpc-fallback resolver  --wallet <spec>  --network <id>`;
 
 async function main() {
   const { command, positional, flags } = parseArgs(process.argv.slice(2));
@@ -114,6 +116,17 @@ async function main() {
         process.exitCode = 2;
       }
     } finally { await w.close(); }
+    return;
+  }
+
+  if (command === "serve") {
+    const { serve } = await import("./serve.mjs");
+    await serve({
+      input: process.stdin, output: process.stdout,
+      open: () => openWallet(cfg),
+      pay: (w, url, opts) => payExact(w, url, opts),
+      ping: (w) => w.rpc.getServerInfo(),
+    });
     return;
   }
 

@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { fundingReport } from "./funding.mjs";
 import { resourceUrl } from "./url.mjs";
+import { acquireWalletLock } from "./lock.mjs";
 
 import {
   encodePaymentSignatureHeader,
@@ -46,12 +47,15 @@ export function loadEnvFile(file) {
 }
 
 // Build a wallet config from env + an optional env file + explicit overrides (overrides win).
-export function resolveWalletConfig({ wasm, rpc, wallet, network, dataDir, configFile } = {}) {
+export function resolveWalletConfig({ wasm, rpc, rpcFallback, wallet, network, dataDir, configFile } = {}) {
   const fileEnv = loadEnvFile(configFile);
   const pick = (k, d = "") => process.env[k] || fileEnv[k] || d;
   return {
     sdkPath: wasm || pick("KASPA_X402_KASPA_WASM_MODULE"),
     rpcUrl: rpc || pick("KASPA_X402_RPC_URL"),
+    // "resolver": when the configured node cannot be used, find a public one. Unset: the configured node or nothing.
+    rpcFallback: rpcFallback || pick("KASPA_X402_RPC_FALLBACK"),
+    acceptPollMs: Number(pick("KASPA_X402_ACCEPT_POLL_MS", "500")),
     fundingWallet: wallet || pick("KASPA_X402_FUNDING_WALLET"),
     network: network || pick("KASPA_X402_NETWORK", "kaspa:testnet-10"),
     dataDir: dataDir || pick("KASPA_X402_DATA_DIR", path.join(process.cwd(), ".kx402")),
@@ -67,7 +71,7 @@ const RESOLVER_SEEDS = [
 ];
 async function resolveNodeUrl(seed, networkId) {
   try {
-    const r = await fetch(`https://${seed}/v2/kaspa/${networkId}/tls/wrpc/borsh`, { signal: AbortSignal.timeout(8000) });
+    const r = await fetch(`https://${seed}/v2/kaspa/${networkId}/tls/wrpc/borsh`, { signal: AbortSignal.timeout(3000) }); // a seed that answers does so in well under a second
     if (r.ok) { const j = await r.json().catch(() => ({})); if (j?.url) return j.url; }
   } catch { /* the caller tries the next seed */ }
   return null;
@@ -76,8 +80,18 @@ async function resolveNodeUrl(seed, networkId) {
 // Connect to `url` and check the node is usable. A node can accept the socket and then never
 // answer, and the SDK's own connect timeout does not always fire, so the whole attempt is raced
 // against a hard timeout.
+// Which wRPC encoding a node address speaks: said in its path (…/borsh, …/json), else told from kaspad's default
+// ports (borsh on 17110 / 17210, JSON on 18110 / 18210), else JSON.
+export function encodingOf(url) {
+  if (/\/borsh(\b|$)/.test(url)) return "borsh";
+  if (/\/json(\b|$)/.test(url)) return "json";
+  let port = "";
+  try { port = new URL(url).port; } catch { /* not a URL: the SDK will say so */ }
+  return port === "17110" || port === "17210" ? "borsh" : "json";
+}
+
 async function connectUsable(sdk, url, networkId, timeoutMs) {
-  const encoding = /\/borsh(\b|$)/.test(url) ? sdk.Encoding.Borsh : sdk.Encoding.SerdeJson;
+  const encoding = encodingOf(url) === "borsh" ? sdk.Encoding.Borsh : sdk.Encoding.SerdeJson;
   const rpc = new sdk.RpcClient({ url, encoding, networkId });
   let timer;
   try {
@@ -90,6 +104,7 @@ async function connectUsable(sdk, url, networkId, timeoutMs) {
       })(),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`node did not answer within ${timeoutMs / 1000}s`)), timeoutMs + 2000); }),
     ]);
+    rpc.nodeUrl = url;
     return rpc;
   } catch (e) {
     rpc.disconnect().catch(() => undefined);
@@ -97,34 +112,64 @@ async function connectUsable(sdk, url, networkId, timeoutMs) {
   } finally { clearTimeout(timer); }
 }
 
-// A configured node is used as given. Otherwise nodes are resolved one seed at a time, in random
-// order, until one connects and is usable (at most MAX_NODE_ATTEMPTS nodes are tried).
+// Which node to use. A configured node comes first. Without `fallback` it is the only one: a wallet pointed at its
+// owner's node does not quietly talk to a public one. With fallback "resolver", or with no configured node, public
+// nodes are resolved one seed at a time, in random order, until one connects and is usable (at most
+// MAX_NODE_ATTEMPTS nodes are tried).
+//   deps: { connect(url, timeoutMs) → rpc, resolve(seed) → url | null, seeds }
 const MAX_NODE_ATTEMPTS = 4;
-async function connectNode(sdk, networkId, rpcUrl) {
-  if (rpcUrl) return connectUsable(sdk, rpcUrl, networkId, 15_000);
-  let attempts = 0, last = "no resolver answered";
-  for (const seed of [...RESOLVER_SEEDS].sort(() => Math.random() - 0.5)) {
-    const url = await resolveNodeUrl(seed, networkId);
+export async function connectInOrder({ configured, fallback, connect, resolve, seeds, shuffle = (xs) => [...xs].sort(() => Math.random() - 0.5) }) {
+  let last = "no resolver answered";
+  if (configured) {
+    const resolverNext = fallback === "resolver";
+    try { return await connect(configured, resolverNext ? 4_000 : 15_000); }
+    catch (e) {
+      if (!resolverNext) throw e;
+      last = `configured node: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  }
+  let attempts = 0;
+  for (const seed of shuffle(seeds)) {
+    const url = await resolve(seed);
     if (!url) continue;
-    try { return await connectUsable(sdk, url, networkId, 6_000); }
+    try { return await connect(url, 6_000); }
     catch (e) { last = e instanceof Error ? e.message : String(e); }
     if (++attempts >= MAX_NODE_ATTEMPTS) break;
   }
-  throw new Error(`could not connect to a usable ${networkId} wRPC node (${attempts} tried; last: ${last})`);
+  throw new Error(`could not connect to a usable wRPC node (${configured ? "the configured node and " : ""}${attempts} public tried; last: ${last})`);
 }
 
-// Wait until the payment tx is accepted per the SAME REST indexer the gateway verifies against
-// (api.kaspa.org) — not the node — so we never present before the indexer has caught up.
-async function waitForAcceptance(apiBase, txid, timeoutMs) {
+function connectNode(sdk, networkId, rpcUrl, fallback) {
+  return connectInOrder({
+    configured: rpcUrl, fallback, seeds: RESOLVER_SEEDS,
+    connect: (url, timeoutMs) => connectUsable(sdk, url, networkId, timeoutMs),
+    resolve: (seed) => resolveNodeUrl(seed, networkId),
+  });
+}
+
+// Has the indexer the whole transaction, as the gateway will read it? The gateway compares the indexed transaction
+// with the one presented, inputs and outputs included; an index that already says "accepted" and does not yet hold
+// them makes it refuse a payment that is on the chain.
+export function indexedInFull(chain, safe) {
+  return chain?.is_accepted === true
+    && (chain.inputs || []).length === (safe.inputs || []).length
+    && (chain.outputs || []).length === (safe.outputs || []).length;
+}
+
+// Wait until the payment is accepted, and indexed in full, per the SAME REST indexer the gateway verifies against
+// (api.kaspa.org) — not the node — so we never present before the indexer has caught up. The indexer shows a
+// payment a few seconds after it was sent; it is asked every `pollMs`.
+export async function waitForAcceptance(apiBase, txid, safe, { timeoutMs = 150_000, pollMs = 500, fetchImpl = fetch,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
   const want = txid.toLowerCase();
-  const url = `${apiBase.replace(/\/+$/, "")}/transactions/${want}?inputs=false&outputs=false&resolve_previous_outpoints=no`;
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  const url = `${apiBase.replace(/\/+$/, "")}/transactions/${want}?inputs=true&outputs=true&resolve_previous_outpoints=no`;
+  const deadline = now() + timeoutMs;
+  while (now() < deadline) {
     try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
-      if (r.ok) { const j = await r.json().catch(() => ({})); if (j?.is_accepted) return; }
+      const r = await fetchImpl(url, { signal: AbortSignal.timeout(8000) });
+      if (r.ok) { const j = await r.json().catch(() => ({})); if (indexedInFull(j, safe)) return; }
     } catch { /* transient — retry */ }
-    await new Promise((r) => setTimeout(r, 3000));
+    await sleep(pollMs);
   }
   throw new Error(`payment tx ${txid} not accepted per ${apiBase} within ${timeoutMs}ms`);
 }
@@ -186,7 +231,7 @@ export async function openWallet(cfg) {
   const fundingPrivateKey = new sdk.PrivateKey(fundingPrivateKeyHex);
   const fundingAddress = fundingPrivateKey.toAddress(networkId).toString();
 
-  const rpc = await connectNode(sdk, networkId, cfg.rpcUrl); // mainnet: resolve a PNN borsh node
+  const rpc = await connectNode(sdk, networkId, cfg.rpcUrl, cfg.rpcFallback); // mainnet: resolve a PNN borsh node
 
   const addressCodec = H.makeAddressCodec(sdk, networkId);
   const fundingProvider = H.makeFundingProvider({
@@ -197,7 +242,8 @@ export async function openWallet(cfg) {
   const signer = H.makeSigner({ schnorr, dataDir: cfg.dataDir });
 
   return {
-    sdk, rpc, H, networkId, network: cfg.network, dataDir: cfg.dataDir,
+    sdk, rpc, H, networkId, network: cfg.network, dataDir: cfg.dataDir, nodeUrl: rpc.nodeUrl,
+    acceptPollMs: cfg.acceptPollMs > 0 ? cfg.acceptPollMs : 500,
     fundingAddress, addressCodec, fundingProvider, signer,
     // Non-hosted mainnet: the payer broadcasts + waits for acceptance, so the gateway settles via REST-verify.
     broadcast: cfg.network === "kaspa:mainnet" || process.env.KASPA_X402_PAYER_BROADCAST === "1", // also for a testnet gateway that verifies on chain
@@ -236,7 +282,12 @@ export function readOffer(header, network) {
 // Pay an x402 exact offer at `url`. opts: { maxAmountSompi?, dry? }. Returns { offer, status, body, settlement? }.
 export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   url = resourceUrl(url); // the same URL for the offer, the payment and the paid request
+  // How long each step took, in ms, for callers that want to know where a payment's time goes.
+  const timings = {};
+  let mark = performance.now();
+  const lap = (name) => { const t = performance.now(); timings[name] = Math.round(t - mark); mark = t; };
   const header = await wallet.H.fetchPaymentRequired(url);
+  lap("offer");
   const offer = readOffer(header, wallet.network);
   const maxSompi = maxAmountSompi ? String(maxAmountSompi) : offer.amount;
   if (BigInt(offer.amount) > BigInt(maxSompi))
@@ -261,11 +312,17 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
     },
   });
 
+  // From here the wallet's coins are read and one is spent: no other spender of this wallet may run until the
+  // payment is accepted and its change coin exists (lock.mjs). A dry run spends nothing and takes no lock.
+  const lock = dry ? null : await acquireWalletLock(wallet.fundingAddress, { who: "kx402 pay" });
+  lap("lock");
+  try {
   const paymentIdentifier = `kx402-${Date.now().toString(36)}-${Math.floor(performance.now()).toString(36)}`;
   const payment = await client.createPayment(header, { url, paymentIdentifier });
   if (payment.scheme !== "exact" || payment.paymentPayload.payload.type !== "exact-transaction")
     throw new Error("offer did not produce an exact-transaction payment");
 
+  lap("build");
   // The wallet coins this payment spends and the change coins it creates, for callers that track coins.
   const safe = JSON.parse(payment.paymentPayload.payload.transaction);
   const fundingScript = wallet.sdk.payToAddressScript(wallet.fundingAddress);
@@ -284,7 +341,10 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
     const txid = String(tx.id);
     broadcastTxid = txid;
     await wallet.rpc.submitTransaction({ transaction: tx });
-    await waitForAcceptance(wallet.chainApiBase, txid, 150_000);
+    lap("submit");
+    await waitForAcceptance(wallet.chainApiBase, txid, safe, { pollMs: wallet.acceptPollMs });
+    lap("accepted");
+    lock?.release(); // accepted: the change coin is there for the next spender
     if (process.env.KX402_DIAG) await diagCompare(wallet.chainApiBase, txid, JSON.parse(payment.paymentPayload.payload.transaction));
   }
 
@@ -292,9 +352,10 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   const sigHeader = encodePaymentSignatureHeader(payment.paymentPayload);
   const res = await fetch(url, { method: "GET", redirect: "error", headers: { [PAYMENT_SIGNATURE_HEADER]: sigHeader } });
   const text = await res.text();
+  lap("paidRequest");
   let body; try { body = JSON.parse(text); } catch { body = text; }
 
-  const result = { offer, status: res.status, body, txid: broadcastTxid, spent, change };
+  const result = { offer, status: res.status, body, txid: broadcastTxid, spent, change, timings };
   const settleHeader = res.headers.get(PAYMENT_RESPONSE_HEADER);
   if (res.status >= 200 && res.status < 300 && settleHeader) {
     const settlement = decodePaymentResponseHeader(settleHeader);
@@ -309,6 +370,7 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
     };
   }
   return result;
+  } finally { lock?.release(); }
 }
 
 // The resource's input rides in the query on an exact GET: text for summarize, prompt/model for chat, etc.
