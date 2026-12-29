@@ -48,6 +48,8 @@ const FEE_HEADROOM_SOMPI = 3_000_000n;
 const DEFAULT_HEAD_AMOUNT = 100_000_000n;
 const DEFAULT_ADDITIVE_THRESHOLD = 10_000_000n;
 const EXACT_KIP10_COMPUTE_BUDGET = 10;
+// Stands in for an input signature, at its exact size so the fee comes out the same.
+const BLANK_INPUT_SIGNATURE = "00".repeat(66);
 const NATIVE_SUBNETWORK_ID = "00".repeat(20);
 const CONFIRMATION = "I_UNDERSTAND_THIS_USES_TESTNET_FUNDS";
 
@@ -457,7 +459,8 @@ export function makeFundingProvider(input) {
       };
     },
     async authorizeExactPayment() {},
-    async payExactTransaction(request) {
+    // With `sign: false` the same transaction is built with blank signatures, which no node accepts.
+    async payExactTransaction(request, { sign = true } = {}) {
       return buildExactTransaction({
         rpc: input.rpc,
         sdk: input.sdk,
@@ -468,6 +471,8 @@ export function makeFundingProvider(input) {
         schnorr: input.schnorr,
         request,
         spentOutpoints: input.spentOutpoints,
+        checkSpend: input.checkSpend,
+        sign,
       });
     },
     async getUtxos(addresses) {
@@ -546,12 +551,14 @@ async function buildStandardExactTransaction(input) {
       inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
     });
     const signatureScripts = inputBases.map((_, index) =>
-      input.sdk.createInputSignature(
-        unsigned,
-        index,
-        input.fundingPrivateKey,
-        input.sdk.SighashType.All,
-      ),
+      input.sign
+        ? input.sdk.createInputSignature(
+            unsigned,
+            index,
+            input.fundingPrivateKey,
+            input.sdk.SighashType.All,
+          )
+        : BLANK_INPUT_SIGNATURE,
     );
     return new input.sdk.Transaction({
       ...txShape,
@@ -572,6 +579,9 @@ async function buildStandardExactTransaction(input) {
       throw new Error(
         `the coins picked (${fundingAmount} sompi) do not cover the payment and a fee of ${fee} sompi`,
       );
+    // What leaves the wallet: change too small to keep goes to the fee.
+    const change = fundingAmount - paymentAmount - fee;
+    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount);
     signed = build(fee);
     const minimumFee = BigInt(
       input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
@@ -587,15 +597,16 @@ async function buildStandardExactTransaction(input) {
       );
     fee = minimumFee + minimumFee / 10n;
   }
-  for (const coin of funding)
-    markOutpointSpent(input.spentOutpoints, coin.outpoint);
+  if (input.sign)
+    for (const coin of funding)
+      markOutpointSpent(input.spentOutpoints, coin.outpoint);
   return exactPaymentArtifact(
     signed,
     input.fundingAddress,
     input.request,
     0,
     input.schnorr,
-    input.fundingPrivateKeyHex,
+    input.sign ? input.fundingPrivateKeyHex : null,
   );
 }
 
@@ -634,6 +645,7 @@ async function buildKip10ExactTransaction(input) {
   ];
   if (change >= 10_000_000n)
     outputs.push({ value: change, scriptPublicKey: changeScriptPublicKey });
+  input.checkSpend?.(change >= 10_000_000n ? fundingNeeded : fundingAmount);
   const headInput = p2shComputeBudgetInputBase(
     head.expectedHeadOutpoint,
     headAmount,
@@ -669,12 +681,14 @@ async function buildKip10ExactTransaction(input) {
       { ...fundingInput, signatureScript: "" },
     ],
   });
-  const fundingSignature = input.sdk.createInputSignature(
-    unsigned,
-    1,
-    input.fundingPrivateKey,
-    input.sdk.SighashType.All,
-  );
+  const fundingSignature = input.sign
+    ? input.sdk.createInputSignature(
+        unsigned,
+        1,
+        input.fundingPrivateKey,
+        input.sdk.SighashType.All,
+      )
+    : BLANK_INPUT_SIGNATURE;
   const headSignatureScript = input.sdk.payToScriptHashSignatureScript(
     head.headRedeemScript,
     buildKip10AdditiveBorrowArgs(),
@@ -686,14 +700,14 @@ async function buildKip10ExactTransaction(input) {
       { ...fundingInput, signatureScript: fundingSignature },
     ],
   });
-  markOutpointSpent(input.spentOutpoints, fundingUtxo.outpoint);
+  if (input.sign) markOutpointSpent(input.spentOutpoints, fundingUtxo.outpoint);
   return exactPaymentArtifact(
     signed,
     input.fundingAddress,
     input.request,
     1,
     input.schnorr,
-    input.fundingPrivateKeyHex,
+    input.sign ? input.fundingPrivateKeyHex : null,
   );
 }
 
@@ -729,12 +743,14 @@ function exactPaymentArtifact(
       inputIndex: authorizationInputIndex,
       expiresAt: request.authorizationExpiresAt,
       digest: authorizationDigest,
-      signature: bytesToHex(
-        schnorr.sign(
-          hexToBytes(authorizationDigest, { expectedLength: 32 }),
-          hexToBytes(fundingPrivateKeyHex, { expectedLength: 32 }),
-        ),
-      ),
+      signature: fundingPrivateKeyHex
+        ? bytesToHex(
+            schnorr.sign(
+              hexToBytes(authorizationDigest, { expectedLength: 32 }),
+              hexToBytes(fundingPrivateKeyHex, { expectedLength: 32 }),
+            ),
+          )
+        : "00".repeat(64),
     },
     payerAddress,
     fundingSource: "hot-wallet",

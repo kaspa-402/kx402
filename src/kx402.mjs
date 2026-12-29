@@ -14,6 +14,7 @@
 // Common flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --wallet <spec>  --network <id>
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
 // KASPA_X402_FUNDING_WALLET (wallet-key:<path> or 64-hex), KASPA_X402_NETWORK (default kaspa:testnet-10).
+// Spending limits (KASPA_X402_MAX_PER_PAYMENT_SOMPI, KASPA_X402_BUDGET_SOMPI, KASPA_X402_BUDGET_PERIOD) have no flag.
 import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel } from "./wallet.mjs";
 
 function parseArgs(argv) {
@@ -102,7 +103,7 @@ async function main() {
     const w = await openWallet(cfg);
     try {
       const r = await payExact(w, full, { maxAmountSompi: flags.max, dry: !!flags.dry });
-      if (r.dry) { console.log(JSON.stringify({ txid: r.txid, spent: r.spent, change: r.change, safe: r.safe }, null, 2)); return; }
+      if (r.dry) { const { offer, dry, ...details } = r; console.log(JSON.stringify(details, null, 2)); return; }
       if (asJson) { console.log(JSON.stringify(r, null, 2)); return; }
       if (r.status >= 200 && r.status < 300) {
         const summary = r.body?.result?.summary;
