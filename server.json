@@ -2,12 +2,12 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Kali123411/kx402",
   "description": "Kaspa x402 agent payer — pay x402 v2 services on Kaspa (KAS) per call, no account or API key",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "kx402",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "transport": {
         "type": "stdio"
       },
@@ -39,6 +39,18 @@
           "isRequired": false
         },
         {
+          "name": "KASPA_X402_RPC_URL",
+          "description": "Optional: your own node's wRPC address (synced, run with --utxoindex). Unset: a public node is resolved automatically.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "KASPA_X402_RPC_FALLBACK",
+          "description": "Optional: resolver lets kx402 use a public node when the configured one does not answer.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "KASPA_X402_MAX_PER_PAYMENT_SOMPI",
           "description": "Optional hard cap on one payment, in sompi. The tool's max_sompi can only lower it.",
           "format": "string",
@@ -53,6 +65,12 @@
         {
           "name": "KASPA_X402_BUDGET_PERIOD",
           "description": "The budget's period, such as 30m, 24h or 7d.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "name": "KASPA_X402_DATA_DIR",
+          "description": "Where the budget's payment log is kept: an absolute path (default ~/.kx402).",
           "format": "string",
           "isRequired": false
         }
