@@ -18,6 +18,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
+import { readFileSync } from "node:fs";
 
 import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas } from "./wallet.mjs";
 
@@ -45,7 +46,9 @@ const inputShape = {
 const textResult = (obj) => ({ content: [{ type: "text", text: JSON.stringify(obj, null, 2) }] });
 const errResult = (e) => ({ isError: true, content: [{ type: "text", text: `kx402 error: ${e instanceof Error ? e.message : String(e)}` }] });
 
-const server = new McpServer({ name: "kx402", version: "0.1.0" });
+// The version agents see is the package's own, so the two cannot drift apart.
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+const server = new McpServer({ name: "kx402", version });
 
 server.registerTool(
   "kaspa_x402_address",
