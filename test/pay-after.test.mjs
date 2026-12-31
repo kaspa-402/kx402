@@ -83,7 +83,8 @@ function setup(t, { coins = 2, vars = {}, header = true, gateway = () => ({ stat
       const payment = JSON.parse(Buffer.from(init.headers["PAYMENT-SIGNATURE"] ?? init.headers["payment-signature"], "base64").toString("utf8"));
       seen.presented.push(payment);
       seen.lockHeldWhilePresenting.push(fs.existsSync(lockPath(MINE)));
-      const a = gateway(seen.presented.length, payment, chain);
+      seen.heldWhilePresenting = (seen.heldWhilePresenting ?? []).concat([heldStore(dir, MINE).list().map((e) => e.charged)]);
+      const a = await gateway(seen.presented.length, payment, chain);
       return new Response(JSON.stringify(a.body), { status: a.status });
     }
     return new Response("{}", { status: 402, headers: { "PAYMENT-REQUIRED": Buffer.from(JSON.stringify(offer)).toString("base64"), ...(header ? { "x-pay-after-report": "1" } : {}) } });
@@ -118,7 +119,32 @@ test("served: kx402 broadcasts nothing, holds the wallet's lock while presenting
   assert.equal(r.payAfter, true);
   assert.equal(seen.submitted.length, 0);
   assert.deepEqual(seen.lockHeldWhilePresenting, [true]);
+  assert.deepEqual(seen.heldWhilePresenting, [["presenting"]]); // written before it left, removed once served
   assert.deepEqual(wallet.held.list(), []);
+});
+
+test("kx402 stops while waiting for the gateway: the next start finds the payment held and sends its coins back after 15 minutes", async (t) => {
+  let release;
+  const hang = new Promise((r) => (release = r));
+  const { wallet, seen, dir } = setup(t, { gateway: () => hang });
+  // the gateway never answers this process; the process "dies" here (the promise is left unresolved)
+  const stranded = payExact(wallet, URL_);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(seen.presented.length, 1);
+  // a fresh start reads the same data directory
+  const again = heldStore(dir, MINE);
+  const [entry] = again.list();
+  assert.equal(entry.charged, "presenting");
+  assert.equal(entry.txid, JSON.parse(seen.presented[0].payload.transaction).id);
+  const restarted = { ...wallet, held: again };
+  const early = await maintainHeld(restarted, { now: () => Date.parse(entry.at) + 60_000 });
+  assert.equal(early[0].state, "held");
+  assert.equal(seen.submitted.length, 0);
+  const late = await maintainHeld(restarted, { now: () => Date.parse(entry.at) + HOLD_MS + 1 });
+  assert.match(late[0].state, /^sent back/);
+  assert.equal(seen.submitted.length, 1);
+  release({ status: 502, body: { ok: false, charged: false } }); // let the stranded call end so the test can finish
+  await stranded.catch(() => undefined);
 });
 
 test("not charged: the coins are held, and the next payment spends them first", async (t) => {

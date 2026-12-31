@@ -461,6 +461,20 @@ async function presentHeld(wallet, { url, client, payment, safe, offer, spent, c
     } catch { return false; }
   };
 
+  // Written down before the payment leaves this process: if kx402 stops while waiting for the gateway, the next
+  // start finds the payment held and deals with it. Removed once the report is served.
+  const entry = {
+    txid: safe.id,
+    outpoints: spent.map((c) => outpointKey({ txid: c.txid, index: c.index })),
+    payer: wallet.fundingAddress,
+    url,
+    at: new Date().toISOString(),
+    costSompi: String(costSompi),
+    spentAt,
+    charged: "presenting",
+  };
+  wallet.held.add(entry);
+
   let got = await present();
   lap("paidRequest");
   if (got.res?.status === 409 && got.body?.error === "payment_in_use") { await sleep(waits.inUseMs); got = await present(); }
@@ -486,6 +500,7 @@ async function presentHeld(wallet, { url, client, payment, safe, offer, spent, c
       const extra = readKaspaSettlementExtension(settlement);
       result.settlement = { transaction: settlement.transaction, amount: settlement.amount, chargedAmount: applied.chargedAmount, finality: extra?.finality, paymentOutputIndex: extra?.paymentOutputIndex };
     }
+    wallet.held.remove(safe.id);
     // the gateway broadcast it and waited for acceptance; the change coin is there once the chain shows it
     await waitForAcceptance(wallet.chainApiBase, safe.id, safe, { pollMs: wallet.acceptPollMs, timeoutMs: waits.acceptForMs }).catch(() => undefined);
     return result;
@@ -493,16 +508,7 @@ async function presentHeld(wallet, { url, client, payment, safe, offer, spent, c
   // Not served: the signed payment exists and may still go through. Its coins are held; the next payment spends
   // them first, or they go back to the wallet after 15 minutes. Its cost stays counted until the chain shows it
   // can never go through.
-  wallet.held.add({
-    txid: safe.id,
-    outpoints: spent.map((c) => outpointKey({ txid: c.txid, index: c.index })),
-    payer: wallet.fundingAddress,
-    url,
-    at: new Date().toISOString(),
-    costSompi: String(costSompi),
-    spentAt,
-    charged: got.body?.charged ?? "unknown",
-  });
+  wallet.held.add({ ...entry, charged: got.body?.charged ?? "unknown" });
   for (const c of spent) wallet.spentOutpoints.delete(outpointKey({ txid: c.txid, index: c.index }));
   result.held = true;
   return result;
