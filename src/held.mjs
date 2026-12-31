@@ -88,7 +88,7 @@ export async function maintainHeld(wallet, { sendBack = true, now = Date.now, lo
     } else if (state === "ended") {
       store.remove(entry.txid);
       if (entry.costSompi) wallet.spendGuard.returned({ costSompi: entry.costSompi, txid: entry.txid, spentAt: entry.spentAt });
-      report.push({ txid: entry.txid, state: "ended: a coin was spent by another transaction; its cost is back in the budget" });
+      report.push({ txid: entry.txid, state: `ended: a coin was spent by another transaction, so the old payment can never go through${wallet.spendGuard.hasBudget ? "; its cost is back in the budget" : ""}` });
     } else if (state === "held" && sendBack && now() - Date.parse(entry.at) >= HOLD_MS) {
       const tx = await wallet.fundingProvider.selfSend(entry.outpoints);
       if (tx) {
