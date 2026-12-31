@@ -20,7 +20,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { readFileSync } from "node:fs";
 
-import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas } from "./wallet.mjs";
+import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, withHeldUpkeep } from "./wallet.mjs";
 
 // MCP speaks JSON-RPC over stdout — redirect any stray library/WASM logging to stderr so it can't
 // corrupt the protocol stream. (The transport writes to stdout directly, not via console.log.)
@@ -34,6 +34,18 @@ function getWallet() {
   }
   return walletPromise;
 }
+
+// Held payments (pay after the report, held.mjs): their upkeep runs every minute while the server is up, never
+// during a payment. Their coins go back to the wallet once they have been held 15 minutes.
+let paying = 0;
+const upkeepTimer = setInterval(async () => {
+  if (!walletPromise || paying) return;
+  try {
+    const w = await walletPromise;
+    if (w.held.list().length) await withHeldUpkeep(w);
+  } catch { /* reported by the upkeep; tried again next minute */ }
+}, Number(process.env.KX402_HELD_UPKEEP_MS) || 60_000);
+upkeepTimer.unref();
 
 const inputShape = {
   url: z.string().url().describe("The x402 resource URL (returns HTTP 402 with a PAYMENT-REQUIRED header)."),
@@ -94,7 +106,9 @@ server.registerTool(
   async ({ url, max_sompi, ...params }) => {
     try {
       const w = await getWallet();
-      const r = await payExact(w, applyInput(url, params), { maxAmountSompi: max_sompi });
+      paying += 1;
+      let r;
+      try { r = await payExact(w, applyInput(url, params), { maxAmountSompi: max_sompi }); } finally { paying -= 1; }
       return textResult({
         ok: r.status >= 200 && r.status < 300,
         status: r.status,

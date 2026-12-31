@@ -31,7 +31,9 @@ function setup(t, vars = {}, { coins = 1, minimumFee = 0n, submit = async () => 
   class Transaction {
     constructor(shape) {
       Object.assign(this, shape);
-      this.id = crypto.createHash("sha256").update(JSON.stringify(shape, (_, v) => (typeof v === "bigint" ? String(v) : v))).digest("hex");
+      // as the real SDK: the id does not cover the signatures, so signing leaves it unchanged
+      const unsignedShape = { ...shape, inputs: shape.inputs.map(({ signatureScript, ...rest }) => rest) };
+      this.id = crypto.createHash("sha256").update(JSON.stringify(unsignedShape, (_, v) => (typeof v === "bigint" ? String(v) : v))).digest("hex");
     }
     serializeToSafeJSON() {
       return JSON.stringify({

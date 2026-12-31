@@ -15,7 +15,7 @@
 // Config (flags override env override config-file): KASPA_X402_KASPA_WASM_MODULE, KASPA_X402_RPC_URL,
 // KASPA_X402_FUNDING_WALLET (wallet-key:<path> or 64-hex), KASPA_X402_NETWORK (default kaspa:testnet-10).
 // Spending limits (KASPA_X402_MAX_PER_PAYMENT_SOMPI, KASPA_X402_BUDGET_SOMPI, KASPA_X402_BUDGET_PERIOD) have no flag.
-import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel } from "./wallet.mjs";
+import { openWallet, payExact, readOffer, resolveWalletConfig, applyInput, kas, resourceLabel, withHeldUpkeep } from "./wallet.mjs";
 
 function parseArgs(argv) {
   const flags = {};
@@ -46,6 +46,8 @@ const HELP = `kx402 — Kaspa x402 wallet-agent
   kx402 offer  <url>                  fetch a 402 and print its terms (no payment)
   kx402 pay    <url> [--text "..."]   pay the offer and print the result
   kx402 serve                         stay open and pay requests given as JSON lines on stdin (see src/serve.mjs)
+  kx402 held                          list payments a gateway holds signed and did not take, and what the chain shows
+  kx402 release-held                  send every held payment's coins back to the wallet now (one network fee each)
   kx402 mcp                           run the MCP server (stdio) for agent clients
 
 flags: --config-file <env>  --max <sompi>  --json  --wasm <path>  --rpc <url>  --rpc-fallback resolver  --wallet <spec>  --network <id>`;
@@ -69,6 +71,17 @@ async function main() {
     const w = await openWallet(cfg);
     try { console.log(asJson ? JSON.stringify({ address: w.fundingAddress, network: w.network }) : w.fundingAddress); }
     finally { await w.close(); }
+    return;
+  }
+
+  if (command === "held" || command === "release-held") {
+    const w = await openWallet({ ...cfg, skipHeldUpkeep: true });
+    try {
+      const report = await withHeldUpkeep(w, command === "release-held" ? { now: () => Number.MAX_SAFE_INTEGER } : { sendBack: false });
+      if (asJson) console.log(JSON.stringify(report, null, 2));
+      else if (!report.length) console.log("no held payments");
+      else for (const r of report) console.log(`${r.txid}  ${r.state}`);
+    } finally { await w.close(); }
     return;
   }
 
@@ -127,6 +140,7 @@ async function main() {
       open: () => openWallet(cfg),
       pay: (w, url, opts) => payExact(w, url, opts),
       ping: (w) => w.rpc.getServerInfo(),
+      upkeep: (w) => withHeldUpkeep(w), // held payments: coins back to the wallet after 15 minutes
     });
     return;
   }

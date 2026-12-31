@@ -20,8 +20,9 @@ const within = (promise, ms, what) => {
     .finally(() => clearTimeout(timer));
 };
 
-// deps: { open() → wallet, pay(wallet, url, { maxAmountSompi }) → result, ping(wallet) → Promise }
-export async function serve({ input, output, open, pay, ping, pingMs = 2_500 }) {
+// deps: { open() → wallet, pay(wallet, url, { maxAmountSompi }) → result, ping(wallet) → Promise,
+//         upkeep(wallet) → Promise (optional: the held payments' upkeep, run every upkeepMs between requests) }
+export async function serve({ input, output, open, pay, ping, pingMs = 2_500, upkeep, upkeepMs = 60_000 }) {
   const say = (o) => output.write(JSON.stringify(o) + "\n");
   let wallet = null;
   const drop = async () => { const w = wallet; wallet = null; if (w) await w.close().catch(() => undefined); };
@@ -32,11 +33,23 @@ export async function serve({ input, output, open, pay, ping, pingMs = 2_500 }) 
   };
   await ready();
   say({ ready: true, address: wallet.fundingAddress, node: wallet.nodeUrl ?? null });
+  // between requests only: a payment and the upkeep never run at once
+  let busy = false;
+  const timer = upkeep
+    ? setInterval(async () => {
+        if (busy || !wallet) return;
+        busy = true;
+        try { await upkeep(wallet); } catch { /* reported by the upkeep; tried again next time */ } finally { busy = false; }
+      }, upkeepMs)
+    : null;
+  timer?.unref?.();
   for await (const line of readline.createInterface({ input })) {
     if (!line.trim()) continue;
     let req;
     try { req = JSON.parse(line); } catch { say({ id: null, ok: false, error: "not a JSON line" }); continue; }
     if (typeof req?.url !== "string") { say({ id: req?.id ?? null, ok: false, error: 'a request is {"id","url","max"}' }); continue; }
+    while (busy) await new Promise((r) => setTimeout(r, 50));
+    busy = true;
     try {
       const w = await ready();
       const result = await pay(w, req.url, { maxAmountSompi: req.max });
@@ -45,7 +58,8 @@ export async function serve({ input, output, open, pay, ping, pingMs = 2_500 }) 
     } catch (e) {
       await drop();
       say({ id: req.id ?? null, ok: false, error: e instanceof Error ? e.message : String(e) });
-    }
+    } finally { busy = false; }
   }
+  if (timer) clearInterval(timer);
   await drop();
 }

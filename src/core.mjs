@@ -471,8 +471,16 @@ export function makeFundingProvider(input) {
         schnorr: input.schnorr,
         request,
         spentOutpoints: input.spentOutpoints,
+        preferredOutpoints: input.preferredOutpoints,
         checkSpend: input.checkSpend,
         sign,
+      });
+    },
+    // the wallet's coins `outpoints` sent back to itself, signed (held.mjs); null when none is unspent
+    async selfSend(outpoints) {
+      return buildSelfSend({
+        rpc: input.rpc, sdk: input.sdk, networkId: input.networkId,
+        fundingPrivateKey: input.fundingPrivateKey, fundingAddress: input.fundingAddress, outpoints,
       });
     },
     async getUtxos(addresses) {
@@ -510,6 +518,8 @@ async function buildStandardExactTransaction(input) {
       10_000_000n +
       FEE_HEADROOM_SOMPI,
     input.spentOutpoints,
+    undefined,
+    new Set(input.preferredOutpoints?.() ?? []),
   );
   const funding = fundingUtxos.map((utxo) => ({
     outpoint: utxo.outpoint,
@@ -550,6 +560,9 @@ async function buildStandardExactTransaction(input) {
       ...txShape,
       inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
     });
+    // Checked before signing, with the transaction's id (signing does not change it): what leaves the wallet,
+    // where change too small to keep goes to the fee.
+    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount, String(unsigned.id));
     const signatureScripts = inputBases.map((_, index) =>
       input.sign
         ? input.sdk.createInputSignature(
@@ -579,10 +592,7 @@ async function buildStandardExactTransaction(input) {
       throw new Error(
         `the coins picked (${fundingAmount} sompi) do not cover the payment and a fee of ${fee} sompi`,
       );
-    // What leaves the wallet: change too small to keep goes to the fee.
-    const change = fundingAmount - paymentAmount - fee;
-    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount);
-    signed = build(fee);
+    signed = build(fee); // checks the budget before it signs
     const minimumFee = BigInt(
       input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
     );
@@ -608,6 +618,47 @@ async function buildStandardExactTransaction(input) {
     input.schnorr,
     input.sign ? input.fundingPrivateKeyHex : null,
   );
+}
+
+// The wallet's own coins `outpoints` (outpoint keys) sent back to the wallet in one transaction, signed;
+// the fee as for a payment. Used to end a payment a gateway holds signed but did not take (held.mjs): once
+// this is accepted, that payment can never go through. Returns the signed transaction, or null when none of
+// the coins is unspent any more.
+export async function buildSelfSend(input) {
+  const wanted = new Set(input.outpoints);
+  const coins = (await getAddressUtxos(input.rpc, input.fundingAddress)).filter((u) =>
+    wanted.has(`${String(u.outpoint.txid).toLowerCase()}:${u.outpoint.index}`),
+  );
+  if (coins.length === 0) return null;
+  const funding = coins.map((utxo) => ({
+    outpoint: utxo.outpoint,
+    amount: BigInt(utxo.amount),
+    scriptPublicKey: scriptPublicKeyFromSerialized(input.sdk, utxo.scriptPublicKey),
+  }));
+  const total = funding.reduce((sum, coin) => sum + coin.amount, 0n);
+  const inputBases = funding.map((coin) => p2pkLegacyInputBase(coin.outpoint, coin.amount, coin.scriptPublicKey, 0n));
+  const build = (fee) => {
+    const outputs = [{ value: total - fee, scriptPublicKey: input.sdk.payToAddressScript(input.fundingAddress) }];
+    const txShape = {
+      version: 0, outputs, lockTime: 0n, subnetworkId: NATIVE_SUBNETWORK_ID, gas: 0n,
+      storageMass: exactStorageMass(funding, outputs), payload: "",
+    };
+    const unsigned = new input.sdk.Transaction({ ...txShape, inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })) });
+    const signatureScripts = inputBases.map((_, index) =>
+      input.sdk.createInputSignature(unsigned, index, input.fundingPrivateKey, input.sdk.SighashType.All),
+    );
+    return new input.sdk.Transaction({ ...txShape, inputs: inputBases.map((base, index) => ({ ...base, signatureScript: signatureScripts[index] })) });
+  };
+  let fee = feeForInputs(funding.length, DEFAULT_FEE_SOMPI);
+  for (let round = 0; ; round += 1) {
+    if (total - fee < 10_000_000n) throw new Error(`the held coins (${total} sompi) are too small to send back after a fee of ${fee} sompi`);
+    const signed = build(fee);
+    const minimumFee = BigInt(input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n);
+    if (minimumFee === 0n) throw new Error("the self-send is too heavy to be a standard transaction");
+    if (fee >= minimumFee) return signed;
+    if (round >= 4) throw new Error(`the self-send needs a fee of ${minimumFee} sompi; ${fee} was reached`);
+    fee = minimumFee + minimumFee / 10n;
+  }
 }
 
 async function buildKip10ExactTransaction(input) {

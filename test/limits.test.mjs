@@ -22,7 +22,9 @@ function budgetGuard(logDir) {
   const limits = read({ KASPA_X402_BUDGET_SOMPI: "1000", KASPA_X402_BUDGET_PERIOD: "24h", KASPA_X402_DATA_DIR: logDir });
   return { clock, guard: makeSpendGuard(limits, ADDRESS, { now: () => clock.now }) };
 }
-const pay = (costSompi) => ({ costSompi, amountSompi: costSompi, txid: "a".repeat(64), payTo: "kaspatest:qqseller" });
+// each payment its own transaction id, as real ones have (the log counts each id once)
+let paid = 0;
+const pay = (costSompi) => ({ costSompi, amountSompi: costSompi, txid: String(++paid).padStart(64, "a"), payTo: "kaspatest:qqseller" });
 
 test("no variable set: no limit, and nothing is written", (t) => {
   const home = tmp(t);
@@ -163,4 +165,22 @@ test("payments made at the same time cannot pass the budget together, under the 
   const results = await Promise.allSettled(Array.from({ length: 8 }, payOnce));
   assert.equal(results.filter((r) => r.status === "fulfilled").length, 3);
   assert.ok(results.filter((r) => r.status === "rejected").every((r) => /over budget/.test(r.reason.message)));
+});
+
+test("a returned payment comes back to the budget only while the payment it returns still counts", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "kx402-returned-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let clock = Date.parse("2027-01-01T00:00:00Z");
+  const guard = makeSpendGuard(readLimits((k) => ({ KASPA_X402_BUDGET_SOMPI: "100", KASPA_X402_BUDGET_PERIOD: "24h", KASPA_X402_DATA_DIR: dir })[k]), "kaspa:returned", { now: () => clock });
+  const spentAt = guard.record({ costSompi: 60n, amountSompi: 50n, txid: "t1", payTo: "p" });
+  assert.throws(() => guard.check(60n), /over budget/);
+  guard.returned({ costSompi: 60n, txid: "t1", spentAt });
+  guard.check(60n); // back in the budget
+  // a payment from before the period, returned now, gives nothing extra
+  clock += 25 * 3600_000;
+  const s2 = guard.record({ costSompi: 90n, amountSompi: 80n, txid: "t2", payTo: "p" });
+  guard.returned({ costSompi: 60n, txid: "t1", spentAt }); // t1 is outside the 24 h period: no effect
+  assert.throws(() => guard.check(20n), /over budget/);
+  guard.returned({ costSompi: 90n, txid: "t2", spentAt: s2 });
+  guard.check(100n);
 });
