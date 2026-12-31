@@ -22,7 +22,9 @@ function budgetGuard(logDir) {
   const limits = read({ KASPA_X402_BUDGET_SOMPI: "1000", KASPA_X402_BUDGET_PERIOD: "24h", KASPA_X402_DATA_DIR: logDir });
   return { clock, guard: makeSpendGuard(limits, ADDRESS, { now: () => clock.now }) };
 }
-const pay = (costSompi) => ({ costSompi, amountSompi: costSompi, txid: "a".repeat(64), payTo: "kaspatest:qqseller" });
+// each payment its own transaction id, as real ones have (the log counts each id once)
+let paid = 0;
+const pay = (costSompi) => ({ costSompi, amountSompi: costSompi, txid: String(++paid).padStart(64, "a"), payTo: "kaspatest:qqseller" });
 
 test("no variable set: no limit, and nothing is written", (t) => {
   const home = tmp(t);

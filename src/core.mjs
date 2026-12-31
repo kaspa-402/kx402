@@ -560,6 +560,9 @@ async function buildStandardExactTransaction(input) {
       ...txShape,
       inputs: inputBases.map((base) => ({ ...base, signatureScript: "" })),
     });
+    // Checked before signing, with the transaction's id (signing does not change it): what leaves the wallet,
+    // where change too small to keep goes to the fee.
+    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount, String(unsigned.id));
     const signatureScripts = inputBases.map((_, index) =>
       input.sign
         ? input.sdk.createInputSignature(
@@ -589,10 +592,7 @@ async function buildStandardExactTransaction(input) {
       throw new Error(
         `the coins picked (${fundingAmount} sompi) do not cover the payment and a fee of ${fee} sompi`,
       );
-    // What leaves the wallet: change too small to keep goes to the fee.
-    const change = fundingAmount - paymentAmount - fee;
-    input.checkSpend?.(change >= 10_000_000n ? paymentAmount + fee : fundingAmount);
-    signed = build(fee);
+    signed = build(fee); // checks the budget before it signs
     const minimumFee = BigInt(
       input.sdk.calculateTransactionFee(input.networkId, signed) ?? 0n,
     );

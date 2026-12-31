@@ -37,7 +37,9 @@ function setup(t, { coins = 2, vars = {}, header = true, gateway = () => ({ stat
   class Transaction {
     constructor(shape) {
       Object.assign(this, shape);
-      this.id = crypto.createHash("sha256").update(JSON.stringify(shape, (_, v) => (typeof v === "bigint" ? String(v) : v))).digest("hex");
+      // as the real SDK: the id does not cover the signatures, so signing leaves it unchanged
+      const unsignedShape = { ...shape, inputs: shape.inputs.map(({ signatureScript, ...rest }) => rest) };
+      this.id = crypto.createHash("sha256").update(JSON.stringify(unsignedShape, (_, v) => (typeof v === "bigint" ? String(v) : v))).digest("hex");
     }
     serializeToSafeJSON() {
       return JSON.stringify({
@@ -286,4 +288,45 @@ test("kx402 serve runs the held upkeep between requests", async () => {
   input.end();
   await done;
   assert.ok(upkeeps >= 2);
+});
+
+test("a budget that fits one payment: crash, identical retry and served count the transaction once", async (t) => {
+  let release;
+  const hang = new Promise((r) => (release = r));
+  let n = 0;
+  const first = setup(t, { coins: 3, vars: budget(COST), gateway: () => (++n === 1 ? hang : { status: 200, body: { ok: true, result: {} } }) });
+  // 1. the process dies while the gateway has the payment
+  const stranded = payExact(first.wallet, URL_);
+  await new Promise((r) => setTimeout(r, 50));
+  const [entry] = heldStore(first.dir, MINE).list();
+  assert.equal(first.log().length, 1);
+  // the dead process's lock: a real restart finds it stale (its process is gone) and takes it over
+  fs.rmSync(lockPath(MINE), { force: true, recursive: true });
+  // 2. restart: the retry spends the held coin first, rebuilds the same transaction, and is served
+  const restarted = { ...first.wallet, held: heldStore(first.dir, MINE), spentOutpoints: new Set() };
+  restarted.fundingProvider = H.makeFundingProvider({
+    rpc: first.wallet.rpc, sdk: first.wallet.sdk, network: NETWORK, networkId: "testnet-10", fundingPrivateKey: "11".repeat(32), fundingPrivateKeyHex: "11".repeat(32),
+    fundingAddress: MINE, schnorr, spentOutpoints: restarted.spentOutpoints, checkSpend: restarted.spendGuard.check, preferredOutpoints: () => restarted.held.outpoints(),
+  });
+  const retry = await payExact(restarted, URL_);
+  assert.equal(retry.status, 200);
+  assert.equal(retry.txid, entry.txid); // the same transaction
+  assert.equal(first.log().filter((l) => !l.returned).length, 1); // counted once
+  assert.deepEqual(restarted.held.list(), []);
+  // 3. the budget fits one payment, and that one is counted: a new, different payment is refused before signing
+  await assert.rejects(payExact(restarted, URL_), /over budget/);
+  release({ status: 200, body: { ok: true, result: {} } });
+  await stranded.catch(() => undefined);
+});
+
+test("an amount returned twice for the same transaction comes back once", async (t) => {
+  const { wallet, log } = setup(t, { vars: budget(COST * 2n) });
+  const spentAt = wallet.spendGuard.record({ costSompi: COST, amountSompi: PRICE, txid: "f".repeat(64), payTo: SELLER });
+  wallet.spendGuard.returned({ costSompi: COST, txid: "f".repeat(64), spentAt });
+  wallet.spendGuard.returned({ costSompi: COST, txid: "f".repeat(64), spentAt });
+  wallet.spendGuard.record({ costSompi: COST, amountSompi: PRICE, txid: "e".repeat(64), payTo: SELLER });
+  // two returns of one payment did not make room for a third payment
+  assert.throws(() => wallet.spendGuard.check(COST * 2n, "d".repeat(64)), /over budget/);
+  wallet.spendGuard.check(COST, "d".repeat(64));
+  assert.equal(log().filter((l) => l.returned).length, 2);
 });
