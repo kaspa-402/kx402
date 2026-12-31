@@ -3,9 +3,11 @@
 // CLI, the MCP server and the SDK all reach it through payExact. No SDK and no network here.
 //
 // The budget counts what leaves the wallet: the amount paid plus the network fee. A payment is
-// checked before it is signed, and written to the log before it is sent. It is never taken back out,
-// because a payment whose outcome is unknown may have gone through. Any doubt about the log (it
-// cannot be read, written or understood) refuses the payment.
+// checked before it is signed, and written to the log before it is sent. It is taken back out only
+// when the chain shows it can never go through: one of its coins spent by another transaction
+// (held.mjs, for a payment a gateway held signed and did not take). A gateway saying "not charged" is
+// never enough, since it could broadcast the payment later. Any doubt about the log (it cannot be
+// read, written or understood) refuses the payment.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -50,19 +52,21 @@ export function readLimits(get) {
   return limits;
 }
 
-// Total of the log's payments made after `since`. Every line must be understood.
+// Total of the log's payments made after `since`, less those returned (a "returned" line names the payment
+// it takes back by the time it was counted, `spentAt`; it counts only while that payment does). Every line
+// must be understood.
 function spentSince(text, since) {
   if (text !== "" && !text.endsWith("\n")) throw new Error("the last line is incomplete");
   let total = 0n;
   text.split("\n").slice(0, -1).forEach((line, i) => {
     let entry;
     try { entry = JSON.parse(line); } catch { /* reported below */ }
-    const at = Date.parse(entry?.at);
+    const at = Date.parse(entry?.returned ? entry?.spentAt : entry?.at);
     if (!Number.isFinite(at) || typeof entry.sompi !== "string" || !/^\d+$/.test(entry.sompi))
       throw new Error(`line ${i + 1} is not a valid entry`);
-    if (at > since) total += BigInt(entry.sompi);
+    if (at > since) total += entry.returned ? -BigInt(entry.sompi) : BigInt(entry.sompi);
   });
-  return total;
+  return total < 0n ? 0n : total;
 }
 
 // The limits as applied to one wallet. `limits` comes from readLimits; the log is kept per address.
@@ -117,11 +121,26 @@ export function makeSpendGuard(limits, address, { now = Date.now } = {}) {
     // holds the wallet's lock (./lock.mjs), as payExact does, so no other process pays in between.
     record({ costSompi, amountSompi, txid, payTo }) {
       if (!hasBudget) return;
+      const at = new Date(now()).toISOString();
       withLog(BigInt(costSompi), (fd) => {
-        const entry = { at: new Date(now()).toISOString(), sompi: String(costSompi), amount: String(amountSompi), txid, payTo };
+        const entry = { at, sompi: String(costSompi), amount: String(amountSompi), txid, payTo };
         fs.writeFileSync(fd, `${JSON.stringify(entry)}\n`);
         fs.fsyncSync(fd);
       });
+      return at;
+    },
+
+    // The chain shows the payment `txid` (counted at `spentAt`) can never go through: its cost comes back.
+    returned({ costSompi, txid, spentAt }) {
+      if (!hasBudget) return;
+      let fd;
+      try {
+        fd = fs.openSync(logFile, "a", 0o600);
+        fs.writeFileSync(fd, `${JSON.stringify({ at: new Date(now()).toISOString(), returned: true, sompi: String(costSompi), txid, spentAt })}\n`);
+        fs.fsyncSync(fd);
+      } finally {
+        if (fd !== undefined) fs.closeSync(fd);
+      }
     },
   };
 }

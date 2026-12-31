@@ -21,11 +21,15 @@ export function outpointKey(outpoint) {
 // (more coins, more fee). One coin when a single coin covers the amount (the largest, as before);
 // otherwise the largest coins first until they cover it, so the payment uses as few as possible.
 // Throws when the usable coins, or the first `maxInputs` of them, do not reach the amount.
-export function selectFundingUtxos(candidates, minimumAmount, spentOutpoints, maxInputs = MAX_FUNDING_INPUTS) {
+// `preferred` (outpoint keys) come first whatever their size: the coins of a payment a gateway holds
+// signed but did not take (held.mjs), so the next payment spends them and the old one can never go through.
+export function selectFundingUtxos(candidates, minimumAmount, spentOutpoints, maxInputs = MAX_FUNDING_INPUTS, preferred = new Set()) {
   const minimumFor = typeof minimumAmount === "function" ? minimumAmount : () => minimumAmount;
+  const first = (utxo) => (preferred.has(outpointKey(utxo.outpoint)) ? 0 : 1);
   const usable = candidates
     .filter((utxo) => !spentOutpoints?.has(outpointKey(utxo.outpoint)))
     .sort((left, right) => {
+      if (first(left) !== first(right)) return first(left) - first(right);
       const l = BigInt(left.amount), r = BigInt(right.amount);
       return l > r ? -1 : l < r ? 1 : 0;
     });

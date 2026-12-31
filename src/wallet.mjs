@@ -11,6 +11,7 @@ import { fundingReport, outpointKey } from "./funding.mjs";
 import { makeSpendGuard, readLimits } from "./limits.mjs";
 import { resourceUrl } from "./url.mjs";
 import { acquireWalletLock } from "./lock.mjs";
+import { heldStore, maintainHeld } from "./held.mjs";
 
 import {
   encodePaymentSignatureHeader,
@@ -20,9 +21,15 @@ import {
 import {
   DirectModeClient,
   MemoryChannelStore,
+  PAYMENT_REQUIRED_HEADER,
   PAYMENT_RESPONSE_HEADER,
   PAYMENT_SIGNATURE_HEADER,
 } from "@kaspa-x402/client";
+
+// A gateway that takes the payment only after its report says so on its offer; kx402 then presents the
+// payment unbroadcast and lets the gateway broadcast it once the report exists. KASPA_X402_PAY_AFTER=off
+// keeps today's flow (broadcast first) everywhere.
+export const PAY_AFTER_HEADER = "x-pay-after-report";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SOMPI = 100_000_000n;
@@ -239,18 +246,20 @@ export async function openWallet(cfg) {
   const rpc = await connectNode(sdk, networkId, cfg.rpcUrl, cfg.rpcFallback); // mainnet: resolve a PNN borsh node
 
   const spentOutpoints = new Set();
+  const held = heldStore(cfg.dataDir, fundingAddress);
   const addressCodec = H.makeAddressCodec(sdk, networkId);
   const fundingProvider = H.makeFundingProvider({
     rpc, sdk, network: cfg.network, networkId,
     fundingPrivateKey, fundingPrivateKeyHex, fundingAddress, schnorr,
     spentOutpoints, checkSpend: spendGuard.check,
+    preferredOutpoints: () => held.outpoints(), // a held payment's coins go first (held.mjs)
   });
   const signer = H.makeSigner({ schnorr, dataDir: cfg.dataDir });
 
-  return {
+  const wallet = {
     sdk, rpc, H, networkId, network: cfg.network, dataDir: cfg.dataDir, nodeUrl: rpc.nodeUrl,
     acceptPollMs: cfg.acceptPollMs > 0 ? cfg.acceptPollMs : 500,
-    fundingAddress, addressCodec, fundingProvider, signer, spendGuard, spentOutpoints,
+    fundingAddress, addressCodec, fundingProvider, signer, spendGuard, spentOutpoints, held,
     // Non-hosted mainnet: the payer broadcasts + waits for acceptance, so the gateway settles via REST-verify.
     broadcast: cfg.network === "kaspa:mainnet" || process.env.KASPA_X402_PAYER_BROADCAST === "1", // also for a testnet gateway that verifies on chain
     chainApiBase: cfg.chainApiBase || CHAIN_API_BASE[cfg.network],
@@ -260,6 +269,28 @@ export async function openWallet(cfg) {
     },
     async close() { await rpc.disconnect().catch(() => undefined); },
   };
+  // A payment a gateway held and did not take, still open after 15 minutes while kx402 was not running:
+  // its coins go back to the wallet now (held.mjs). A problem here is reported and does not stop the wallet.
+  if (held.list().length && !cfg.skipHeldUpkeep)
+    await withHeldUpkeep(wallet).catch((e) => console.error(`kx402: held payments: ${e instanceof Error ? e.message : e}`));
+  return wallet;
+}
+
+// The held payments' upkeep under the wallet's lock (a self-send spends coins like a payment).
+export async function withHeldUpkeep(wallet, opts = {}) {
+  const lock = await acquireWalletLock(wallet.fundingAddress, { who: "kx402 held upkeep" });
+  try {
+    return await maintainHeld(wallet, { log: (l) => console.error(`kx402: ${l}`), ...opts });
+  } finally { lock.release(); }
+}
+
+// The offer at `url`: its PAYMENT-REQUIRED header, and whether the gateway takes the payment after the report.
+export async function fetchOffer(url) {
+  const response = await fetch(url, { redirect: "error" });
+  if (response.status !== 402) throw new Error(`${url} expected 402, got ${response.status}: ${await response.text()}`);
+  const header = response.headers.get(PAYMENT_REQUIRED_HEADER);
+  if (!header) throw new Error(`${url} missing PAYMENT-REQUIRED`);
+  return { header, payAfter: response.headers.get(PAY_AFTER_HEADER) === "1" && process.env.KASPA_X402_PAY_AFTER !== "off" };
 }
 
 // Decode the base64-JSON PAYMENT-REQUIRED header and pick the exact requirement for our network.
@@ -294,7 +325,8 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   const timings = {};
   let mark = performance.now();
   const lap = (name) => { const t = performance.now(); timings[name] = Math.round(t - mark); mark = t; };
-  const header = await wallet.H.fetchPaymentRequired(url);
+  const { header, payAfter: offered } = await fetchOffer(url);
+  const payAfter = offered && !dry;
   lap("offer");
   const offer = readOffer(header, wallet.network);
   const maxSompi = String(wallet.spendGuard.maxFor(offer.amount, maxAmountSompi));
@@ -349,13 +381,18 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
     return { offer, dry: true, txid: String(tx.id), spent, change, safe };
   }
 
-  // Count the payment before anything leaves this process, and keep it counted whatever happens next.
+  // Count the payment before anything leaves this process, and keep it counted whatever happens next
+  // (it comes back only on the chain's proof that it can never go through: held.mjs).
+  let spentAt;
   try {
-    wallet.spendGuard.record({ costSompi, amountSompi: offer.amount, txid: safe.id, payTo: offer.payTo });
+    spentAt = wallet.spendGuard.record({ costSompi, amountSompi: offer.amount, txid: safe.id, payTo: offer.payTo });
   } catch (e) { // nothing was sent: the coins picked are free for another payment
     for (const c of spent) wallet.spentOutpoints.delete(outpointKey({ txid: c.txid, index: c.index }));
     throw e;
   }
+
+  if (payAfter)
+    return await presentHeld(wallet, { url, client, payment, safe, offer, spent, change, costSompi, spentAt, timings, lap });
 
   // Non-hosted mainnet: broadcast the signed tx ourselves and wait for on-chain acceptance, so the
   // gateway settles by observing it on-chain (the gateway never needs to broadcast → no gateway wRPC).
@@ -395,6 +432,80 @@ export async function payExact(wallet, url, { maxAmountSompi, dry } = {}) {
   }
   return result;
   } finally { lock?.release(); }
+}
+
+// Pay after the report: the payment goes to the gateway unbroadcast, and the gateway broadcasts it only once
+// its report exists. The gateway's `charged` field says what happened; whenever the coins may still be the
+// wallet's, they are recorded as held (held.mjs), so the next payment spends them first.
+const PAY_AFTER_WAITS = { inUseMs: 5_000, collectMs: 20_000, collectTries: 3, unknownPollMs: 5_000, unknownForMs: 120_000, acceptForMs: 60_000 };
+
+async function presentHeld(wallet, { url, client, payment, safe, offer, spent, change, costSompi, spentAt, timings, lap }) {
+  const waits = { ...PAY_AFTER_WAITS, ...(wallet.payAfterWaits ?? {}) };
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const sigHeader = encodePaymentSignatureHeader(payment.paymentPayload);
+  const present = async () => {
+    try {
+      const res = await fetch(url, { method: "GET", redirect: "error", headers: { [PAYMENT_SIGNATURE_HEADER]: sigHeader } });
+      const text = await res.text();
+      let body; try { body = JSON.parse(text); } catch { body = text; }
+      return { res, body };
+    } catch (error) {
+      return { error };
+    }
+  };
+  const served = (g) => g.res && g.res.status >= 200 && g.res.status < 300 && g.body?.result !== undefined;
+  const accepted = async () => {
+    try {
+      const r = await fetch(`${wallet.chainApiBase.replace(/\/+$/, "")}/transactions/${safe.id}?inputs=false&outputs=false`, { signal: AbortSignal.timeout(8000) });
+      return r.ok && (await r.json()).is_accepted === true;
+    } catch { return false; }
+  };
+
+  let got = await present();
+  lap("paidRequest");
+  if (got.res?.status === 409 && got.body?.error === "payment_in_use") { await sleep(waits.inUseMs); got = await present(); }
+  // taken but not handed over: the same payment collects the report
+  for (let i = 0; i < waits.collectTries && !served(got) && got.body?.charged === true; i += 1) { await sleep(waits.collectMs); got = await present(); }
+  // not known (no answer, or the gateway could not tell): the chain decides; accepted → collect
+  if (!served(got) && (got.error || got.body?.charged === "unknown" || got.body?.charged === undefined)) {
+    for (let waited = 0; waited < waits.unknownForMs; waited += waits.unknownPollMs) {
+      if (await accepted()) {
+        for (let i = 0; i < waits.collectTries && !served(got); i += 1) { got = await present(); if (!served(got)) await sleep(waits.collectMs); }
+        break;
+      }
+      await sleep(waits.unknownPollMs);
+    }
+  }
+
+  const result = { offer, payAfter: true, status: got.res?.status ?? 0, body: got.error ? { error: String(got.error?.message ?? got.error) } : got.body, txid: safe.id, spent, change, timings };
+  if (served(got)) {
+    const settleHeader = got.res.headers.get(PAYMENT_RESPONSE_HEADER);
+    if (settleHeader) {
+      const settlement = decodePaymentResponseHeader(settleHeader);
+      const applied = await client.applySettlement(payment, settlement);
+      const extra = readKaspaSettlementExtension(settlement);
+      result.settlement = { transaction: settlement.transaction, amount: settlement.amount, chargedAmount: applied.chargedAmount, finality: extra?.finality, paymentOutputIndex: extra?.paymentOutputIndex };
+    }
+    // the gateway broadcast it and waited for acceptance; the change coin is there once the chain shows it
+    await waitForAcceptance(wallet.chainApiBase, safe.id, safe, { pollMs: wallet.acceptPollMs, timeoutMs: waits.acceptForMs }).catch(() => undefined);
+    return result;
+  }
+  // Not served: the signed payment exists and may still go through. Its coins are held; the next payment spends
+  // them first, or they go back to the wallet after 15 minutes. Its cost stays counted until the chain shows it
+  // can never go through.
+  wallet.held.add({
+    txid: safe.id,
+    outpoints: spent.map((c) => outpointKey({ txid: c.txid, index: c.index })),
+    payer: wallet.fundingAddress,
+    url,
+    at: new Date().toISOString(),
+    costSompi: String(costSompi),
+    spentAt,
+    charged: got.body?.charged ?? "unknown",
+  });
+  for (const c of spent) wallet.spentOutpoints.delete(outpointKey({ txid: c.txid, index: c.index }));
+  result.held = true;
+  return result;
 }
 
 // The resource's input rides in the query on an exact GET: text for summarize, prompt/model for chat, etc.
